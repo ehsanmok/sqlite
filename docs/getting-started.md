@@ -31,7 +31,7 @@ Then install:
 pixi install
 ```
 
-> `libsqlite` is installed automatically from `conda-forge`. You do not need system SQLite headers or a C compiler.
+> `libsqlite` (`>=3.45`) is installed automatically from `conda-forge`. You do not need system SQLite headers or a C compiler.
 
 To track `main` directly from git, add `preview = ["pixi-build"]` under `[workspace]` and use:
 

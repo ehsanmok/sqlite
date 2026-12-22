@@ -34,6 +34,7 @@ links = [
   "Tutorial|/docs/tutorial/01-queries-and-binding/index.html",
   "Architecture|/docs/architecture/index.html",
   "Performance|/docs/performance/index.html",
+  "Standards|/docs/standards-and-compliance/index.html",
 ]
 
 [pages]
@@ -51,6 +52,6 @@ Key rules:
 (2) `Database` and all derived handles (`Statement`, `Transaction`, `Savepoint`, `Backup`, `Table[T]`, `Query[T]`, `Migrator`) share an `ArcPointer[_ConnState]`, so Mojo ASAP destruction can never close `sqlite3*` prematurely.
 (3) Use `with db.transaction():` for automatic commit/rollback, or `with db.transaction(TransactionMode.Immediate) as tx:` for conditional `tx.rollback()`, early `tx.commit()`, or nested `with tx.savepoint("name"):`. Never use `_ = tx^`.
 (4) For maximum read throughput, prefer `db.prepare_cached(sql)` + `stmt.step_row()` + `stmt.column_int`/`stmt.column_text_span` (zero heap allocation). For ergonomic reads, use `for row in stmt.rows():` with `row.int_by_name("id")` / `row.text_by_name("name")`.
-(5) ORM models only require `@fieldwise_init struct Model(Copyable, Movable):` — no `Defaultable` and no manual copy constructors. Built-in codecs cover `Bool`, `String`, all `Int*`/`UInt*`/`Float*` SIMD widths, `List[UInt8]`, and `Optional[T]`. Implement `SqlCodec` for custom domain types.
+(5) ORM models only require `@fieldwise_init struct Model(Copyable, Movable):`, with no `Defaultable` and no manual copy constructors. Built-in codecs cover `Bool`, `String`, all `Int*`/`UInt*`/`Float*` SIMD widths, `List[UInt8]`, and `Optional[T]`. Implement `SqlCodec` for custom domain types.
 (6) Prefer `Table[T].insert_many(batch)` for bulk writes, `DatabaseConfig.fast_wal()` for file-backed databases, and `preload_has_many`/`preload_belongs_to` to avoid N+1 queries.
 """

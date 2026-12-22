@@ -92,7 +92,7 @@ sqlite = ">=0.3.0,<0.4"
 pixi install
 ```
 
-Requires [pixi](https://pixi.sh). `libsqlite` installs automatically from `conda-forge`. To track `main` directly from git, add `preview = ["pixi-build"]` under `[workspace]` and use:
+Requires [pixi](https://pixi.sh). `libsqlite` (`>=3.45`) installs automatically from `conda-forge`. To track `main` directly from git, add `preview = ["pixi-build"]` under `[workspace]` and use:
 
 ```toml
 [dependencies]

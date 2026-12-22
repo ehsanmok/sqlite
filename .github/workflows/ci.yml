@@ -45,3 +45,9 @@ jobs:
 
       - name: Run examples
         run: pixi run examples
+
+      - name: Run fuzz tests
+        run: pixi run test-fuzz
+
+      - name: Check formatting
+        run: pixi run format-check
