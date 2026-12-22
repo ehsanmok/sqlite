@@ -7,11 +7,9 @@ summary: Production WAL & fast-memory presets, RFC 3986 URI connections, Online 
 
 # 5. Advanced SQLite
 
-This chapter covers production database tuning, RFC 3986 URI connections, safe online backups (including snapshotting live `:memory:` databases to disk), and extending SQLite's SQL engine with pure-Mojo scalar functions.
-
 ## Production tuning with `DatabaseConfig`
 
-SQLite's out-of-the-box defaults are conservative (rollback journal, `synchronous=FULL`, `foreign_keys=OFF`, small page cache). `DatabaseConfig` provides three battle-tested presets — all using `SQLITE_OPEN_NOMUTEX` by default:
+SQLite defaults to rollback journal mode, `synchronous=FULL`, `foreign_keys=OFF`, and a small page cache. `DatabaseConfig` includes three presets, all using `SQLITE_OPEN_NOMUTEX` by default:
 
 ```mojo
 from sqlite import Database, DatabaseConfig
@@ -34,11 +32,11 @@ var scratch = Database(":memory:", config=DatabaseConfig.fast_memory())
 var ro = Database.open_readonly("app.db", busy_timeout_ms=5000)
 ```
 
-You can also customize individual fields via `DatabaseConfig(...)`, toggle WAL with `db.enable_wal()`, update timeouts via `db.set_busy_timeout(ms)`, interrupt a long query with `db.interrupt()`, inspect arbitrary PRAGMAs with `db.pragma("cache_size")`, or check the runtime SQLite library version with `db.sqlite_version()`.
+You can override individual fields on `DatabaseConfig(...)`, enable WAL later with `db.enable_wal()`, adjust lock wait times with `db.set_busy_timeout(ms)`, cancel a running query with `db.interrupt()`, query PRAGMAs via `db.pragma("cache_size")`, or read the linked SQLite version via `db.sqlite_version()`.
 
 ## RFC 3986 URI filenames (`Database.open_uri`)
 
-SQLite implements RFC 3986 URI filenames when opened with `SQLITE_OPEN_URI`. `Database.open_uri()` exposes this cleanly for shared-cache in-memory databases, read-only query flags, and percent-encoded paths:
+SQLite parses RFC 3986 URI filenames when opened with `SQLITE_OPEN_URI`. `Database.open_uri()` exposes that flag for shared-cache in-memory databases, read-only query options, and percent-encoded paths:
 
 ```mojo
 # Two connections sharing the same named in-memory database:
@@ -49,9 +47,9 @@ var c2 = Database.open_uri("file:shared_mem?mode=memory&cache=shared")
 var ro_uri = Database.open_uri("file:/tmp/my%20data.db?mode=ro", readonly=True)
 ```
 
-## Online Backup API (`Backup`)
+## Online backup API (`Backup`)
 
-Copying a SQLite file directly from disk while writers are active can produce a corrupt snapshot. SQLite's Online Backup API (`sqlite3_backup_*`) copies pages safely while readers and writers stay live — and works identically between `:memory:` and on-disk databases.
+Copying a SQLite file on disk while writers are active can corrupt the copy. SQLite's Online Backup API (`sqlite3_backup_*`) copies pages while readers and writers stay connected, and works between `:memory:` and on-disk databases in either direction.
 
 ### One-shot backup
 
@@ -65,7 +63,7 @@ live.backup_to(snapshot)
 
 ### Incremental page-by-page backup
 
-When backing up a large production database without starving concurrent writers, copy a small number of pages per step and inspect progress:
+To back up a large database without blocking writers for long stretches, copy a fixed page count per step and check progress:
 
 ```mojo
 var backup = live.start_backup(snapshot)
@@ -74,11 +72,11 @@ while not backup.step(pages=64):
 backup.finish()
 ```
 
-Per SQLite's Online Backup specification, `backup.step()` treats transient `SQLITE_BUSY` and `SQLITE_LOCKED` return codes as retryable (`return False`) and raises only on fatal I/O errors. `Backup` holds `ArcPointer[_ConnState]` references to both connections and finalizes cleanly in `__deinit__` if abandoned early.
+Per SQLite's Online Backup specification, `backup.step()` treats transient `SQLITE_BUSY` and `SQLITE_LOCKED` codes as retryable (`return False`) and raises only on fatal I/O errors. `Backup` retains `ArcPointer[_ConnState]` references to both connections and calls `sqlite3_backup_finish` in `__deinit__` if abandoned early.
 
 ## Custom scalar SQL functions (UDFs)
 
-`db.register_scalar_fn[func](name, n_args=..., deterministic=True)` compiles a zero-overhead C-ABI trampoline (`sqlite3_create_function_v2`) backed by `Sqlite3FFI.shared_ptr()` (**30.81M calls/sec**, `32.5 ns/call`), allowing SQLite to invoke your pure-Mojo function directly inside `SELECT`, `WHERE`, `ORDER BY`, generated columns, or expression indexes:
+`db.register_scalar_fn[func](name, n_args=..., deterministic=True)` compiles a C-ABI trampoline (`sqlite3_create_function_v2`) backed by `Sqlite3FFI.shared_ptr()` (30.81M calls/s, 32.5 ns/call). SQLite can invoke the Mojo function inside `SELECT`, `WHERE`, `ORDER BY`, generated columns, or expression indexes:
 
 ```mojo
 from sqlite import Database, UdfArgs, UdfResult
@@ -110,10 +108,10 @@ def main() raises:
     print(db.query_scalar_int("SELECT sum_all(10, 20, NULL, 12)").value())
 ```
 
-### UDF capabilities & safety
+### UDF capabilities and safety
 
-- **Dynamic typing:** Inspect `args.arg_type(idx)` (`ColumnType`) or read/write any of SQLite's five storage classes dynamically with `args.value_arg(idx)` and `result.set_value(val)`.
-- **Expression indexes:** Passing `deterministic=True` (the default) sets `SQLITE_DETERMINISTIC`, allowing SQLite to index expressions like `CREATE INDEX idx_slug ON posts (slugify(title))`.
-- **Exception translation:** Any Mojo `Error` raised inside your UDF callback (including out-of-range `args` access) is caught cleanly at the C-ABI boundary and forwarded to SQLite via `sqlite3_result_error` — never unwinding across C frames.
+- Inspect argument storage classes with `args.arg_type(idx)` (`ColumnType`), or read and return any of SQLite's five storage classes dynamically with `args.value_arg(idx)` and `result.set_value(val)`.
+- Passing `deterministic=True` (the default) sets `SQLITE_DETERMINISTIC`, which lets SQLite index expressions such as `CREATE INDEX idx_slug ON posts (slugify(title))`.
+- Any Mojo `Error` raised inside the callback (including out-of-range `args` access) is caught at the C-ABI boundary and forwarded to SQLite via `sqlite3_result_error` so exceptions never unwind across C frames.
 
-**Next:** [6. End-to-End Application](06-end-to-end-app.md)
+Next: [6. End-to-end application](06-end-to-end-app.md)

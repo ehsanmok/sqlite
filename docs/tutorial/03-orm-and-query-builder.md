@@ -7,11 +7,11 @@ summary: Zero-boilerplate structs with Mojo built-in reflection, Table[T] CRUD, 
 
 # 3. ORM and query builder
 
-`sqlite`'s Layer 3 ORM uses Mojo 1.3.0's built-in `std.reflection` (`reflect[T]`), `__extension` retroactive trait conformances, and `MaybeUninit[T]` direct row decoding. It has **zero external Mojo dependencies** and requires **zero struct boilerplate**.
+Layer 3 uses Mojo 1.3.0's built-in `std.reflection` (`reflect[T]`), `__extension` retroactive trait conformances, and `MaybeUninit[T]` direct row decoding. It has no external Mojo dependencies.
 
 ## Defining a model
 
-Any `@fieldwise_init` struct conforming to `(Copyable, Movable)` works out of the box — no `Defaultable`, no manual copy constructors, and no external schema DSL:
+Any `@fieldwise_init` struct conforming to `(Copyable, Movable)` works directly. You do not need `Defaultable`, manual copy constructors, or a separate schema DSL:
 
 ```mojo
 from sqlite import Database, Table, TableOptions
@@ -27,20 +27,20 @@ struct Product(Copyable, Movable):
 
 ### Built-in type mapping
 
-Every Mojo primitive type is retroactively extended with `SqlCodec`:
+Every Mojo primitive type has a built-in `SqlCodec` extension:
 
 | Mojo type | SQLite column | Notes |
 |---|---|---|
 | `Int`, `Int8/16/32/64`, `UInt8/16/32/64` | `INTEGER` | Covered uniformly via `__extension SIMD: SqlCodec` |
 | `Float32`, `Float64` | `REAL` | IEEE-754 double precision in SQLite |
-| `Bool` | `INTEGER` | Stored as `0` / `1` |
-| `String` | `TEXT` | Full RFC 3629 UTF-8 + embedded NUL safe via `column_bytes` |
-| `List[UInt8]` | `BLOB` | Bulk `Span` copy / `SQLITE_STATIC` bind |
-| `Optional[T]` (for any `T: SqlCodec`) | Nullable column | `None` <-> `SQL NULL`, works with custom codecs automatically |
+| `Bool` | `INTEGER` | Stored as `0` or `1` |
+| `String` | `TEXT` | Full RFC 3629 UTF-8 and embedded NUL safe via `column_bytes` |
+| `List[UInt8]` | `BLOB` | Bulk `Span` copy and `SQLITE_STATIC` bind |
+| `Optional[T]` (for any `T: SqlCodec`) | Nullable column | `None` maps to `SQL NULL`, including custom codecs |
 
 ## Schema options (`TableOptions`)
 
-Configure primary keys, `AUTOINCREMENT`, `UNIQUE` constraints, SQLite `STRICT` tables, single/composite indexes, and foreign keys via `TableOptions`:
+Configure primary keys, `AUTOINCREMENT`, `UNIQUE` constraints, SQLite `STRICT` tables, single or composite indexes, and foreign keys via `TableOptions`:
 
 ```mojo
 var db = Database.in_memory()
@@ -53,12 +53,11 @@ products.create()
 products.create_index("idx_products_price", "price")
 ```
 
-- **SQL-92 reserved-keyword safety:** Every table and column identifier is automatically double-quoted and escaped (`quote_ident`), so even reserved SQL keywords (`select`, `order`, `group`) or table names with spaces/quotes work safely.
-- **`STRICT` tables (`strict=True`):** Emits SQLite 3.37+ `STRICT` DDL, rejecting mismatched runtime column types with `SQLITE_CONSTRAINT_DATATYPE` (`3091`).
+Every table and column name is double-quoted and escaped with `quote_ident`, so reserved SQL keywords (`select`, `order`, `group`) and names with spaces or quotes work without error. Passing `strict=True` emits SQLite 3.37+ `STRICT` DDL, rejecting mismatched runtime column types with `SQLITE_CONSTRAINT_DATATYPE` (`3091`).
 
-## `Table[T]` CRUD, multi-row `insert_many`, batch lookup & streaming
+## `Table[T]` CRUD, multi-row `insert_many`, batch lookup, and streaming
 
-`Table[T]` pre-computes all CRUD SQL templates once at construction time and caches every prepared statement on the connection:
+`Table[T]` pre-computes its CRUD SQL templates once at construction and caches compiled statements on the connection:
 
 ```mojo
 # Single insert (returns last_insert_rowid)
@@ -86,7 +85,7 @@ _ = products.delete_by_id(3)
 
 ### Zero-`List` streaming (`iter()`) vs `all(capacity_hint=...)`
 
-For large tables, stream decoded structs lazily without allocating a `List[T]` via `Table[T].iter()` (returns a `ModelIter[T]` that automatically returns its pooled `Statement` on loop completion or early `break` — **6.39M typed structs/s**):
+For large tables, stream decoded structs lazily without allocating a `List[T]` via `Table[T].iter()` (6.39M typed structs/s). `iter()` returns a `ModelIter[T]` that returns its pooled `Statement` to the cache when the loop finishes or breaks early:
 
 ```mojo
 var total_value = 0.0
@@ -97,11 +96,11 @@ for p in products.iter():
 var all_products = products.all(capacity_hint=10_000)
 ```
 
-> `insert_many` checks `in_transaction()` automatically: if you are already inside an outer `with db.transaction():`, it joins your transaction; otherwise it opens and commits its own atomic transaction.
+> `insert_many` checks `in_transaction()` automatically. If you are already inside an outer `with db.transaction():`, it joins that transaction; otherwise it opens and commits its own.
 
-## Fluent parameterized `Query[T]` builder
+## Parameterized `Query[T]` builder
 
-Call `table.select()` to compose SQL-injection-safe queries. Every column/table identifier is quoted via `quote_ident`, and every predicate value is bound through SQLite `?` parameters:
+Call `table.select()` to compose parameterized queries. Identifiers are escaped with `quote_ident`, and every predicate value binds through a SQLite `?` placeholder:
 
 ```mojo
 var results = (
@@ -118,22 +117,16 @@ var results = (
 )
 ```
 
-### Complete predicate & terminal reference
+### Predicate and terminal reference
 
-- **Comparison predicates:** `where_eq`, `where_ne`, `where_gt`, `where_gte`, `where_lt`, `where_lte`, `where_like`
-- **Null & set predicates:** `where_is_null`, `where_is_not_null`, `where_in` (`List[Int]`), `where_in_text` (`List[String]`), `where_in_values` (`List[SqlValue]`), `where_raw(clause, params)`
-- **Ordering & pagination:** `order_by(col, desc=False)`, `limit(n)`, `offset(n)`, `to_sql()`
-- **Terminal methods:**
-  - `.all(capacity_hint=64)` — decode all matching rows directly into `List[T]`
-  - `.iter()` — stream matching rows lazily via `ModelIter[T]` (zero `List` allocation)
-  - `.first()` — execute with `LIMIT 1` and return `Optional[T]`
-  - `.count()` — execute `SELECT COUNT(*) ...`
-  - `.exists()` — execute `SELECT 1 ... LIMIT 1` and return `Bool`
-  - `.delete()` — execute parameterized `DELETE FROM ... WHERE ...` and return rows deleted
+- Comparison predicates: `where_eq`, `where_ne`, `where_gt`, `where_gte`, `where_lt`, `where_lte`, `where_like`
+- Null and set predicates: `where_is_null`, `where_is_not_null`, `where_in` (`List[Int]`), `where_in_text` (`List[String]`), `where_in_values` (`List[SqlValue]`), `where_raw(clause, params)`
+- Ordering and pagination: `order_by(col, desc=False)`, `limit(n)`, `offset(n)`, `to_sql()`
+- Terminal methods: `.all(capacity_hint=64)` returns `List[T]`, `.iter()` streams via `ModelIter[T]`, `.first()` returns `Optional[T]` with `LIMIT 1`, `.count()` runs `SELECT COUNT(*)`, `.exists()` runs `SELECT 1 ... LIMIT 1`, and `.delete()` runs parameterized `DELETE FROM ... WHERE ...` and returns rows deleted.
 
 ## Custom domain types with `SqlCodec`
 
-Implement the 3-method `SqlCodec` trait on any domain struct (validated emails, UUIDs, timestamps, fixed-point decimals, enums) to use it as a first-class ORM field — including `Optional[YourType]` automatically:
+Implement the 3-method `SqlCodec` trait on any domain struct (validated emails, UUIDs, timestamps, fixed-point decimals, enums) to use it as an ORM field. `Optional[YourType]` works automatically:
 
 ```mojo
 from sqlite import SqlCodec, Statement
@@ -157,10 +150,10 @@ struct Email(Copyable, Movable, SqlCodec, Equatable):
         return Self(address=raw)
 ```
 
-If `decode_sql` raises mid-row, `decode_row[T]` automatically destroys every field already initialized in `MaybeUninit[T]` before propagating the error — zero memory leaks.
+If `decode_sql` raises mid-row, `decode_row[T]` destroys every field already initialized in `MaybeUninit[T]` before propagating the error, so partial decodes never leak memory.
 
 ## Backward-compatible free functions
 
-Existing v0.2.x code using `create_table[T](db, "tbl")`, `insert[T](db, "tbl", row)`, `insert_many[T](db, "tbl", rows)`, and `query[T](db, "tbl", "...")` continues to work unchanged and automatically benefits from v0.3.0's statement cache, multi-row batching, and direct `MaybeUninit[T]` decoder.
+Existing v0.2.x code calling `create_table[T](db, "tbl")`, `insert[T](db, "tbl", row)`, `insert_many[T](db, "tbl", rows)`, and `query[T](db, "tbl", "...")` still works unchanged and uses the v0.3.0 statement cache, multi-row batching, and direct `MaybeUninit[T]` decoder.
 
-**Next:** [4. Relations & Migrations](04-relations-and-migrations.md)
+Next: [4. Relations and migrations](04-relations-and-migrations.md)

@@ -7,13 +7,13 @@ summary: Complete walkthrough of a production WAL-backed task tracker combining 
 
 # 6. End-to-end application
 
-This capstone chapter combines every layer of `sqlite v0.3.0` into one cohesive, production-style application: a WAL-backed **Project & Task Tracker** with versioned schema migrations, validated custom types (`SqlCodec`), atomic bulk writes, nested savepoints, N+1-free relation preloading, typed joins, a pure-Mojo SQL UDF, and a live online backup snapshot.
+This example builds a WAL-backed project and task tracker combining versioned migrations (`Migrator`), a validated custom `SqlCodec` (`Email`), `Table[T]` CRUD and bulk inserts, nested savepoints, parameterized `Query[T]` filtering, zero-`List` streaming (`.iter()`), batch preloading (`preload_has_many`), typed `inner_join`, a pure-Mojo scalar SQL UDF, and an online `Backup` snapshot.
 
-*(This entire program is continuously compiled and executed as part of `tests/test_tutorial_snippets.mojo`.)*
+The full program runs on every CI pass inside `tests/test_tutorial_snippets.mojo`.
 
-## 1. Define domain types and models
+## 1. Domain types and models
 
-Start with a validated `Email` domain type implementing `SqlCodec`, plus two zero-boilerplate `@fieldwise_init` models:
+Define a validated `Email` type implementing `SqlCodec`, along with `Project` and `Task` models:
 
 ```mojo
 from std.tempfile import mkdtemp
@@ -66,9 +66,9 @@ struct Task(Copyable, Movable):
     var note: Optional[String]
 ```
 
-## 2. Register a custom scalar SQL UDF
+## 2. Custom scalar SQL UDF
 
-Define a pure-Mojo helper function callable directly inside SQL queries:
+Register a pure-Mojo scalar function callable directly in SQL expressions:
 
 ```mojo
 def priority_label(args: UdfArgs, result: UdfResult) raises:
@@ -84,9 +84,9 @@ def priority_label(args: UdfArgs, result: UdfResult) raises:
         result.set_text("normal")
 ```
 
-## 3. Open WAL database, run versioned migrations, and seed data
+## 3. Open WAL database, migrate schema, and seed data
 
-Open the file-backed database with `DatabaseConfig.fast_wal()`, apply versioned DDL migrations atomically with `Migrator`, seed projects & tasks inside an `IMMEDIATE` transaction, and demonstrate an explicit nested `Savepoint` rollback:
+Open the database with `DatabaseConfig.fast_wal()`, apply versioned DDL atomically with `Migrator`, seed rows inside an `IMMEDIATE` transaction, and roll back a speculative sub-step with a nested `Savepoint`:
 
 ```mojo
 def main() raises:
@@ -139,10 +139,10 @@ def main() raises:
             sp.rollback()
 ```
 
-## 4. Query, stream, preload, join, invoke UDF, and snapshot
+## 4. Query, stream, preload, join, run UDF, and snapshot
 
 ```mojo
-    # Parameterized fluent Query[T]
+    # Parameterized Query[T]
     var open_high = (
         tasks.select()
         .where_eq("done", False)
@@ -156,7 +156,7 @@ def main() raises:
     for task in tasks.select().where_eq("done", False).iter():
         print("  [open]", task.title)
 
-    # N+1-free batch preload (1 SQL query for all projects)
+    # Batch preload (1 SQL query for all projects)
     var pids = List[Int]()
     pids.append(1)
     pids.append(2)
@@ -178,10 +178,10 @@ def main() raises:
     ).value()
     print("Task 2 severity:", lbl)  # "critical"
 
-    # Live crash-safe Online Backup snapshot
+    # Live online backup snapshot
     var snap = Database(tmpdir + "/tracker_backup.db", config=DatabaseConfig.fast_wal())
     db.backup_to(snap)
     print("Backed up tasks:", snap.query_scalar_int("SELECT COUNT(*) FROM tasks").value())
 ```
 
-**Continue to:** [Architecture](../architecture.md) · [Performance](../performance.md) · [Standards & RFC Compliance](../standards-and-compliance.md)
+Continue to [Architecture](../architecture.md), [Performance](../performance.md), or [Standards and RFC compliance](../standards-and-compliance.md).

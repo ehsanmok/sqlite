@@ -31,7 +31,7 @@ Then install:
 pixi install
 ```
 
-> `libsqlite` is pulled in automatically from `conda-forge` — you do not need to install system SQLite headers or compile any C code.
+> `libsqlite` is installed automatically from `conda-forge`. You do not need system SQLite headers or a C compiler.
 
 To track `main` directly from git, add `preview = ["pixi-build"]` under `[workspace]` and use:
 
@@ -42,7 +42,7 @@ sqlite = { git = "https://github.com/ehsanmok/sqlite.git", branch = "main" }
 
 ## Five-minute tour
 
-### 1. Open a database and run raw SQL
+### 1. Open a database and run SQL
 
 ```mojo
 from sqlite import Database, DatabaseConfig
@@ -63,9 +63,9 @@ def main() raises:
         print(row.int_by_name("id"), "->", row.text_by_name("msg"))
 ```
 
-### 2. Persist Mojo structs with zero boilerplate
+### 2. Persist Mojo structs directly
 
-In `sqlite v0.3.0`, structs only need `@fieldwise_init` and `(Copyable, Movable)` — no `Defaultable` and no manual copy constructors:
+In `sqlite v0.3.0`, model structs need `@fieldwise_init` and `(Copyable, Movable)`. You do not need `Defaultable` or manual copy constructors:
 
 ```mojo
 from sqlite import Database, Table, TableOptions
@@ -102,9 +102,9 @@ def main() raises:
         print(u.id, u.name, "<" + u.email + ">")
 ```
 
-### 3. Production file-backed databases
+### 3. File-backed WAL databases
 
-For any on-disk database, use `DatabaseConfig.fast_wal()` to enable WAL journal mode, `synchronous=NORMAL`, foreign key enforcement, `temp_store=MEMORY`, a 64 MiB page cache, 256 MiB memory-mapped I/O, and a 5-second busy timeout in one call:
+For on-disk databases, `DatabaseConfig.fast_wal()` enables WAL journal mode, `synchronous=NORMAL`, foreign key enforcement, `temp_store=MEMORY`, a 64 MiB page cache, 256 MiB memory-mapped I/O, and a 5-second busy timeout:
 
 ```mojo
 var db = Database("app.db", config=DatabaseConfig.fast_wal())
@@ -116,13 +116,13 @@ If you cloned the `sqlite` repository locally:
 
 ```bash
 pixi run precompile-check   # verify warning-free compilation (-Werror)
-pixi run tests              # run db, orm, and relations/migrations suites
+pixi run tests              # run all 5 test suites (146 tests)
+pixi run test-standards     # run RFC & SQLite C-API conformance suite
+pixi run test-tutorial      # compile and execute all tutorial chapters
 pixi run test-fuzz          # run 16,500 property-based fuzz trials
 pixi run examples           # execute all 10 runnable examples
 pixi run bench              # run compiled throughput benchmarks
 pixi run -e dev docs        # serve documentation locally with mojodoc
 ```
 
-## Next steps
-
-Continue to [Tutorial 1: Queries & Binding](tutorial/01-queries-and-binding.md) to explore statement caching, named parameters, all five SQLite storage classes, and zero-copy scans.
+Next: [1. Queries and binding](tutorial/01-queries-and-binding.md)
