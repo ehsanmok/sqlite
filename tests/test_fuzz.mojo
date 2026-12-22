@@ -20,8 +20,7 @@ Properties verified:
 """
 
 from std.testing import assert_equal, assert_true
-from sqlite.db import Database
-from sqlite.orm import create_table, insert, query
+from sqlite import Database, Table, TableOptions, create_table, insert, query
 from mozz import (
     forall,
     forall_bytes,
@@ -33,24 +32,16 @@ from mozz.rng import Xoshiro256
 
 
 # ---------------------------------------------------------------------------
-# Helper struct for ORM round-trip tests
+# Helper struct for ORM round-trip tests (v0.3.0: zero boilerplate!)
 # ---------------------------------------------------------------------------
 
 
 @fieldwise_init
-struct TaggedValue(Copyable, Defaultable):
+struct TaggedValue(Copyable, Movable):
     """Minimal struct used in ORM property tests."""
 
     var tag: String
     var count: Int
-
-    def __init__(out self):
-        self.tag = ""
-        self.count = 0
-
-    def __init__(out self, *, copy: Self):
-        self.tag = copy.tag
-        self.count = copy.count
 
 
 # ---------------------------------------------------------------------------
@@ -149,34 +140,19 @@ def test_fuzz_sql_bytes_safety() raises:
 
 
 def prop_bind_text_roundtrips(s: String) raises -> Bool:
-    """Property: any non-NUL String stored via bind_text is retrieved unchanged.
-
-    ``bind_text`` passes the explicit byte length so SQLite stores the full
-    string.  However, ``column_text`` returns a C-style null-terminated
-    pointer, so retrieval truncates at the first embedded NUL byte.  Strings
-    that contain NUL bytes are skipped (the property returns ``True``) because
-    such inputs cannot roundtrip correctly through ``column_text``.
+    """Property: ANY UTF-8 String (including embedded NUL bytes) round-trips unchanged.
     """
-    # Skip strings with embedded null bytes.
-    # bind_text stores the full string, but column_text returns a C string
-    # (null-terminated), so column retrieval truncates at the first NUL byte.
-    # Strings containing NUL therefore cannot roundtrip correctly.
-    for i in range(s.byte_length()):
-        if s.unsafe_ptr()[unsafe_offset=i] == 0:
-            return True
-    var db = Database(":memory:")
+    var db = Database.in_memory()
     db.execute("CREATE TABLE t (v TEXT)")
 
-    var ins = db.prepare("INSERT INTO t VALUES (?)")
+    var ins = db.prepare_cached("INSERT INTO t VALUES (?)")
     ins.bind_text(1, s)
-    _ = ins.step()
+    _ = ins.exec()
 
-    var q = db.prepare("SELECT v FROM t")
-    var maybe = q.step()
-    if not maybe:
+    var q = db.prepare_cached("SELECT v FROM t")
+    if not q.step_row():
         return False  # No row returned — counterexample.
-    ref row = maybe.value()
-    return row.text_val(0) == s
+    return q.column_text(0) == s
 
 
 def test_fuzz_bind_text_roundtrip() raises:
@@ -365,6 +341,35 @@ def test_fuzz_sql_injection_safety() raises:
 
 
 # ---------------------------------------------------------------------------
+# Property 9: Query[T] builder SQL injection safety (forall[String])
+# ---------------------------------------------------------------------------
+
+
+def prop_query_builder_sql_injection_safe(s: String) raises -> Bool:
+    """Property: Query[T].where_eq treats any random String purely as data."""
+    var db = Database.in_memory()
+    var items = Table[TaggedValue](db, "items")
+    items.create()
+    _ = items.insert(TaggedValue(tag=s, count=7))
+
+    var matches = items.select().where_eq("tag", s).all()
+    if len(matches) != 1:
+        return False
+    return matches[0].tag == s and matches[0].count == 7
+
+
+def test_fuzz_query_builder_injection_safety() raises:
+    """Query[T].where_eq round-trips and stays injection-safe for any String."""
+    forall[String](
+        prop_query_builder_sql_injection_safe,
+        gen_string,
+        minimize_string,
+        trials=1_500,
+        seed=9,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -393,5 +398,8 @@ def main() raises:
 
     test_fuzz_sql_injection_safety()
     print("test_fuzz_sql_injection_safety       PASSED (2000 trials)")
+
+    test_fuzz_query_builder_injection_safety()
+    print("test_fuzz_query_builder_injection_safety PASSED (1500 trials)")
 
     print("\nAll fuzz/property tests passed.")

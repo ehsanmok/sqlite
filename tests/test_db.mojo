@@ -34,9 +34,54 @@ Coverage:
 from std.testing import assert_equal, assert_true, assert_false
 from std.tempfile import mkdtemp
 from std.time import perf_counter_ns
-from sqlite.db import Database, Row, Transaction
-from sqlite.ffi import SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE
-from sqlite.orm import create_table, insert, query as orm_query
+from sqlite import (
+    ColumnType,
+    Database,
+    DatabaseConfig,
+    Row,
+    SQLITE_CONSTRAINT,
+    SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_OPEN_READONLY,
+    SQLITE_OPEN_READWRITE,
+    SqlValue,
+    SqliteError,
+    Transaction,
+    TransactionMode,
+    UdfArgs,
+    UdfResult,
+    create_table,
+    insert,
+    query as orm_query,
+)
+
+
+def _udf_double(args: UdfArgs, result: UdfResult) raises:
+    if args.is_null(0):
+        result.set_null()
+    else:
+        result.set_int(args.int_arg(0) * 2)
+
+
+def _udf_greet(args: UdfArgs, result: UdfResult) raises:
+    if args.is_null(0):
+        result.set_text("hello stranger")
+    else:
+        result.set_text("hello " + args.text_arg(0))
+
+
+def _udf_sum_all(args: UdfArgs, result: UdfResult) raises:
+    var total = 0
+    for i in range(len(args)):
+        if not args.is_null(i):
+            total += args.int_arg(i)
+    result.set_int(total)
+
+
+def _udf_fail_negative(args: UdfArgs, result: UdfResult) raises:
+    var v = args.int_arg(0)
+    if v < 0:
+        raise Error("negative input not allowed")
+    result.set_int(v)
 
 
 # Top-level struct for test_transaction_orm_atomicity (Mojo disallows
@@ -651,14 +696,13 @@ def test_transaction_rollback() raises:
     assert_equal(row.int_val(0), 0, "ROLLBACK should revert the INSERT")
 
 
-# Module-level helper: starts a transaction, inserts, then raises.
-# Being a separate function means its stack frame is torn down on raise,
-# which calls tx.__del__ (→ ROLLBACK) before the exception reaches the caller.
-def _tx_insert_then_raise(mut db: Database) raises:
+# Module-level helper: opens a transaction, inserts a row, and returns without
+# committing; leaving the function scope triggers Transaction.__deinit__ -> ROLLBACK.
+def _tx_insert_without_commit(db: Database) raises:
     var tx = db.transaction()  # BEGIN
-    db.execute("INSERT INTO t VALUES (99)")
-    _ = tx^  # ensure tx is consumed before raise
-    raise Error("intentional test error")
+    db.execute("INSERT INTO t VALUES (42)")
+    assert_true(tx.is_active())
+    # Function returns without calling tx.commit() -> __deinit__ issues ROLLBACK.
 
 
 # -----------------------------------------------------------------------
@@ -696,26 +740,16 @@ def test_transaction_explicit_rollback() raises:
 
 
 def test_transaction_destruction_without_commit_rolls_back() raises:
-    """A ``Transaction`` explicitly destroyed without ``commit()`` issues ROLLBACK.
-
-    In Mojo's ``def`` scoping rules, a ``var`` declared inside a ``try``
-    block lives until the end of the enclosing function, so we use ``_ = tx^``
-    to force immediate destruction and verify the ROLLBACK fires before the
-    subsequent count check.  In production, the equivalent occurs when a
-    function that owns the ``Transaction`` raises and its frame is torn down.
+    """A ``Transaction`` that leaves scope without ``commit()`` issues ROLLBACK.
     """
     var db = Database(":memory:")
     db.execute("CREATE TABLE t (v INTEGER)")
 
-    var tx = db.transaction()  # BEGIN
-    db.execute("INSERT INTO t VALUES (42)")
-    _ = tx^  # consume tx → __del__ → ROLLBACK
+    _tx_insert_without_commit(db)
 
     var q = db.prepare("SELECT COUNT(*) FROM t")
     ref row = q.step().value()
-    assert_equal(
-        row.int_val(0), 0, "Destroying tx without commit must ROLLBACK"
-    )
+    assert_equal(row.int_val(0), 0, "Dropping tx without commit must ROLLBACK")
 
 
 def test_transaction_explicit_rollback_in_except() raises:
@@ -1098,9 +1132,7 @@ def test_open_missing_file_without_create_raises() raises:
     """Without SQLITE_OPEN_CREATE a missing file is an error, with a message."""
     var msg = String("")
     try:
-        _ = Database(
-            _temp_db_path("missing"), flags=SQLITE_OPEN_READWRITE
-        )
+        _ = Database(_temp_db_path("missing"), flags=SQLITE_OPEN_READWRITE)
     except e:
         msg = String(e)
     assert_true("sqlite3_open_v2" in msg)
@@ -1108,7 +1140,8 @@ def test_open_missing_file_without_create_raises() raises:
 
 
 def test_busy_timeout_waits_for_lock() raises:
-    """A locked database fails at once without busy_timeout, and waits with it."""
+    """A locked database fails at once without busy_timeout, and waits with it.
+    """
     var path = _temp_db_path("busy")
     var a = Database(path)
     a.execute("CREATE TABLE t (v INTEGER)")
@@ -1156,6 +1189,350 @@ def test_clear_bindings() raises:
     q.clear_bindings()
     assert_true(q.step_row())
     assert_true(q.column_is_null(0))
+
+
+# -----------------------------------------------------------------------
+# v0.3.0: with-as-tx, TransactionMode, Savepoint
+# -----------------------------------------------------------------------
+
+
+def test_with_transaction_as_tx_conditional_rollback() raises:
+    """``with db.transaction() as tx:`` allows clean rollback without raising.
+    """
+    var db = Database.in_memory()
+    db.execute("CREATE TABLE t (v INTEGER)")
+    assert_false(db.in_transaction())
+
+    with db.transaction(TransactionMode.Immediate) as tx:
+        assert_true(db.in_transaction())
+        assert_true(tx.is_active())
+        db.execute("INSERT INTO t VALUES (10)")
+        tx.rollback()
+        assert_false(tx.is_active())
+
+    assert_false(db.in_transaction())
+    assert_equal(db.query_scalar_int("SELECT COUNT(*) FROM t").value(), 0)
+
+
+def test_with_transaction_as_tx_early_commit() raises:
+    """Calling ``tx.commit()`` inside ``with`` persists and makes exit a no-op.
+    """
+    var db = Database.in_memory()
+    db.execute("CREATE TABLE t (v INTEGER)")
+
+    with db.transaction(TransactionMode.Exclusive) as tx:
+        db.execute("INSERT INTO t VALUES (77)")
+        tx.commit()
+        assert_false(tx.is_active())
+
+    assert_equal(db.query_scalar_int("SELECT v FROM t").value(), 77)
+
+
+def test_nested_savepoints() raises:
+    """Nested savepoints allow partial rollback inside an outer transaction."""
+    var db = Database.in_memory()
+    db.execute("CREATE TABLE log (msg TEXT)")
+
+    with db.transaction() as tx:
+        db.execute("INSERT INTO log VALUES ('outer-1')")
+
+        # Inner savepoint fails and rolls back only its own write.
+        try:
+            with tx.savepoint("step-bad"):
+                db.execute("INSERT INTO log VALUES ('inner-bad')")
+                raise Error("abort inner")
+        except:
+            pass
+
+        # Explicit savepoint rollback without raising.
+        with db.savepoint("step-cond") as sp:
+            db.execute("INSERT INTO log VALUES ('inner-cond')")
+            sp.rollback()
+            assert_false(sp.is_active())
+
+        # Successful savepoint commits into the outer transaction.
+        with tx.savepoint("step-good"):
+            db.execute("INSERT INTO log VALUES ('inner-good')")
+
+    var rows = db.query_all("SELECT msg FROM log ORDER BY rowid")
+    assert_equal(len(rows), 2)
+    assert_equal(rows[0].text_by_name("msg"), "outer-1")
+    assert_equal(rows[1].text_by_name("msg"), "inner-good")
+
+
+# -----------------------------------------------------------------------
+# v0.3.0: LRU statement cache
+# -----------------------------------------------------------------------
+
+
+def test_statement_cache_hits_eviction_and_reentrancy() raises:
+    """LRU statement cache serves hits, evicts LRU on overflow, and is re-entrant.
+    """
+    var db = Database.in_memory(cache_capacity=2)
+    db.execute("CREATE TABLE t (id INTEGER, label TEXT)")
+
+    # Repeated cached prepare hits the cache on calls 2..5.
+    for i in range(5):
+        var ins = db.prepare_cached("INSERT INTO t VALUES (?, ?)")
+        ins.bind_int(1, i)
+        ins.bind_text(2, "v" + String(i))
+        _ = ins.exec()
+    assert_equal(db.cache_misses(), 1)
+    assert_equal(db.cache_hits(), 4)
+    assert_equal(db.cache_size(), 1)
+
+    # Re-entrancy: two simultaneous statements with identical SQL do not alias.
+    var s1 = db.prepare_cached("SELECT id FROM t ORDER BY id")
+    var s2 = db.prepare_cached("SELECT id FROM t ORDER BY id")
+    assert_true(s1.step_row())
+    assert_true(s2.step_row())
+    assert_equal(s1.column_int(0), 0)
+    assert_equal(s2.column_int(0), 0)
+    assert_true(s1.step_row())
+    assert_equal(s1.column_int(0), 1)
+    assert_equal(s2.column_int(0), 0)
+
+    # LRU eviction: capacity=2, caching 3 distinct SQLs caps size at 2.
+    _ = db.query_scalar_int("SELECT 1")
+    _ = db.query_scalar_int("SELECT 2")
+    _ = db.query_scalar_int("SELECT 3")
+    assert_equal(db.cache_size(), 2)
+    db.clear_statement_cache()
+    assert_equal(db.cache_size(), 0)
+
+
+# -----------------------------------------------------------------------
+# v0.3.0: Named parameters, Row by-name, lazy rows(), convenience queries
+# -----------------------------------------------------------------------
+
+
+def test_named_parameters_and_row_by_name() raises:
+    """Named parameters (:x, @y, $z), Row by-name access, and lazy rows()."""
+    var db = Database.in_memory()
+    db.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL)"
+    )
+
+    var ins = db.prepare_cached(
+        "INSERT INTO items (id, name, price) VALUES (:id, @name, $price)"
+    )
+    assert_equal(ins.param_count(), 3)
+    assert_equal(ins.param_name(1), ":id")
+    assert_false(ins.is_readonly())
+
+    ins.bind_named_int(":id", 1)
+    ins.bind_named_text("@name", "Widget")
+    ins.bind_named_float("$price", 12.5)
+    assert_equal(ins.exec(), 1)
+    assert_equal(db.last_insert_rowid(), 1)
+    assert_equal(db.changes(), 1)
+
+    ins.reset()
+    ins.bind_named(":id", SqlValue.Integer(2))
+    ins.bind_named("@name", SqlValue.Text("Gadget"))
+    ins.bind_named("$price", SqlValue.Real(25.0))
+    _ = ins.exec()
+    assert_equal(db.total_changes(), 2)
+
+    # Lazy iteration via `for row in q.rows():` + by-name column access.
+    var q = db.prepare_cached("SELECT id, name, price FROM items ORDER BY id")
+    assert_true(q.is_readonly())
+    assert_equal(q.column_name(1), "name")
+    assert_equal(q.column_index("price"), 2)
+
+    var seen = List[String]()
+    for row in q.rows():
+        seen.append(row.text_by_name("name"))
+        assert_true(row.int_by_name("id") > 0)
+        assert_true(row.float_by_name("price") > 0.0)
+    assert_equal(len(seen), 2)
+    assert_equal(seen[0], "Widget")
+    assert_equal(seen[1], "Gadget")
+
+    # Unknown named parameter raises cleanly.
+    var bad_param = False
+    try:
+        _ = ins.param_index(":missing")
+    except:
+        bad_param = True
+    assert_true(bad_param)
+
+
+def test_execute_params_and_scalar_queries() raises:
+    """``execute_params``, ``query_one``, and ``query_scalar_*`` work seamlessly.
+    """
+    var db = Database.in_memory()
+    db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, n INTEGER, r REAL)")
+
+    var p1 = List[SqlValue]()
+    p1.append(SqlValue.Text("pi"))
+    p1.append(SqlValue.Integer(3))
+    p1.append(SqlValue.Real(3.14159))
+    assert_equal(db.execute_params("INSERT INTO kv VALUES (?, ?, ?)", p1), 1)
+
+    var qp = List[SqlValue]()
+    qp.append(SqlValue.Text("pi"))
+    assert_equal(
+        db.query_scalar_int("SELECT n FROM kv WHERE k = ?", qp).value(), 3
+    )
+    assert_equal(
+        db.query_scalar_text("SELECT k FROM kv WHERE k = ?", qp).value(), "pi"
+    )
+    var flt = db.query_scalar_float("SELECT r FROM kv WHERE k = ?", qp).value()
+    assert_true(flt > 3.14 and flt < 3.15)
+
+    var row = db.query_one("SELECT k, n FROM kv WHERE k = ?", qp)
+    assert_true(Bool(row))
+    assert_equal(row.value().text_by_name("k"), "pi")
+
+    var absent = List[SqlValue]()
+    absent.append(SqlValue.Text("nope"))
+    assert_false(Bool(db.query_one("SELECT k FROM kv WHERE k = ?", absent)))
+    assert_false(
+        Bool(db.query_scalar_int("SELECT n FROM kv WHERE k = ?", absent))
+    )
+
+
+def test_embedded_nul_text_roundtrip() raises:
+    """``column_text`` uses ``sqlite3_column_bytes`` so embedded NUL bytes survive.
+    """
+    var db = Database.in_memory()
+    db.execute("CREATE TABLE t (s TEXT)")
+    var raw = List[UInt8]()
+    raw.append(UInt8(ord("a")))
+    raw.append(UInt8(0))
+    raw.append(UInt8(ord("b")))
+    raw.append(UInt8(0))
+    raw.append(UInt8(ord("c")))
+    var s = String(unsafe_from_utf8=raw)
+    assert_equal(s.byte_length(), 5)
+
+    var ins = db.prepare_cached("INSERT INTO t VALUES (?)")
+    ins.bind_text(1, s)
+    _ = ins.exec()
+
+    var got = db.query_scalar_text("SELECT s FROM t").value()
+    assert_equal(got.byte_length(), 5)
+    assert_equal(got, s)
+
+
+def test_sql_value_and_error_types() raises:
+    """SqlValue union, ColumnType enum, and SqliteError classification."""
+    var a = SqlValue.Integer(42)
+    var b = SqlValue.Integer(42)
+    var c = SqlValue.Text("hello")
+    assert_true(a == b)
+    assert_false(a == c)
+    assert_equal(a.column_type(), ColumnType.Integer)
+    assert_equal(SqlValue.Null().column_type(), ColumnType.Null)
+    assert_equal(String(a), "42")
+    assert_equal(String(SqlValue.Null()), "NULL")
+
+    var err = SqliteError(
+        code=SQLITE_CONSTRAINT,
+        message="unique failed",
+        extended_code=SQLITE_CONSTRAINT_UNIQUE,
+        sql="INSERT INTO u VALUES (1)",
+    )
+    assert_true(err.is_constraint())
+    assert_true(err.is_unique_violation())
+    assert_false(err.is_busy())
+    assert_true("ext=" in String(err))
+
+
+def test_database_config_fast_wal_and_version() raises:
+    """DatabaseConfig.fast_wal(), sqlite_version(), and Database.open_readonly().
+    """
+    var path = _temp_db_path("wal_cfg")
+    var db = Database(path, config=DatabaseConfig.fast_wal())
+    assert_true(db.sqlite_version().byte_length() >= 5)
+    var mode = db.query_scalar_text("PRAGMA journal_mode").value()
+    assert_equal(mode, "wal")
+    assert_equal(db.query_scalar_int("PRAGMA foreign_keys").value(), 1)
+    db.execute("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (123)")
+
+    var ro = Database.open_readonly(path)
+    assert_equal(ro.query_scalar_int("SELECT x FROM t").value(), 123)
+
+
+# -----------------------------------------------------------------------
+# v0.3.0: Online Backup API
+# -----------------------------------------------------------------------
+
+
+def test_online_backup_oneshot_and_incremental() raises:
+    """``backup_to`` and incremental ``start_backup`` copy live databases accurately.
+    """
+    var src = Database.in_memory()
+    src.execute("CREATE TABLE nums (id INTEGER PRIMARY KEY, label TEXT)")
+    with src.transaction():
+        var ins = src.prepare_cached("INSERT INTO nums VALUES (?, ?)")
+        for i in range(200):
+            ins.bind_int(1, i)
+            ins.bind_text(2, "item_" + String(i))
+            _ = ins.step_row()
+            ins.reset()
+
+    # One-shot backup into another in-memory database.
+    var dst1 = Database.in_memory()
+    src.backup_to(dst1)
+    assert_equal(
+        dst1.query_scalar_int("SELECT COUNT(*) FROM nums").value(), 200
+    )
+    assert_equal(
+        dst1.query_scalar_text("SELECT label FROM nums WHERE id = 42").value(),
+        "item_42",
+    )
+
+    # Incremental backup 2 pages at a time.
+    var dst2 = Database.in_memory()
+    var b = src.start_backup(dst2)
+    var steps = 0
+    while not b.step(pages=2):
+        steps += 1
+    assert_true(b.page_count() >= 1)
+    assert_equal(b.remaining(), 0)
+    assert_equal(b.progress(), 1.0)
+    b.finish()
+    assert_equal(
+        dst2.query_scalar_int("SELECT COUNT(*) FROM nums").value(), 200
+    )
+
+
+# -----------------------------------------------------------------------
+# v0.3.0: Custom scalar SQL functions (UDFs)
+# -----------------------------------------------------------------------
+
+
+def test_custom_scalar_udfs() raises:
+    """Custom Mojo scalar UDFs handle ints, text, NULLs, variadics, and errors.
+    """
+    var db = Database.in_memory()
+    db.register_scalar_fn[_udf_double]("double_int", n_args=1)
+    db.register_scalar_fn[_udf_greet]("greet", n_args=1)
+    db.register_scalar_fn[_udf_sum_all]("sum_all", n_args=-1)
+    db.register_scalar_fn[_udf_fail_negative]("check_pos", n_args=1)
+
+    assert_equal(db.query_scalar_int("SELECT double_int(21)").value(), 42)
+    assert_false(Bool(db.query_scalar_int("SELECT double_int(NULL)")))
+    assert_equal(
+        db.query_scalar_text("SELECT greet('Mojo')").value(), "hello Mojo"
+    )
+    assert_equal(
+        db.query_scalar_text("SELECT greet(NULL)").value(), "hello stranger"
+    )
+    assert_equal(
+        db.query_scalar_int("SELECT sum_all(1, 2, 3, NULL, 4)").value(), 10
+    )
+    assert_equal(db.query_scalar_int("SELECT check_pos(7)").value(), 7)
+
+    # Exception raised in Mojo callback propagates cleanly as a SQLite error.
+    var err_msg = String("")
+    try:
+        _ = db.query_scalar_int("SELECT check_pos(-5)")
+    except e:
+        err_msg = String(e)
+    assert_true("negative input not allowed" in err_msg)
 
 
 # -----------------------------------------------------------------------
@@ -1330,5 +1707,29 @@ def main() raises:
     print("test_busy_timeout_waits_for_lock         PASSED")
     test_clear_bindings()
     print("test_clear_bindings                      PASSED")
+
+    # v0.3.0 features
+    test_with_transaction_as_tx_conditional_rollback()
+    print("test_with_transaction_as_tx_conditional_rollback PASSED")
+    test_with_transaction_as_tx_early_commit()
+    print("test_with_transaction_as_tx_early_commit PASSED")
+    test_nested_savepoints()
+    print("test_nested_savepoints                   PASSED")
+    test_statement_cache_hits_eviction_and_reentrancy()
+    print("test_statement_cache_hits_eviction_and_reentrancy PASSED")
+    test_named_parameters_and_row_by_name()
+    print("test_named_parameters_and_row_by_name    PASSED")
+    test_execute_params_and_scalar_queries()
+    print("test_execute_params_and_scalar_queries   PASSED")
+    test_embedded_nul_text_roundtrip()
+    print("test_embedded_nul_text_roundtrip         PASSED")
+    test_sql_value_and_error_types()
+    print("test_sql_value_and_error_types           PASSED")
+    test_database_config_fast_wal_and_version()
+    print("test_database_config_fast_wal_and_version PASSED")
+    test_online_backup_oneshot_and_incremental()
+    print("test_online_backup_oneshot_and_incremental PASSED")
+    test_custom_scalar_udfs()
+    print("test_custom_scalar_udfs                  PASSED")
 
     print("\nAll db tests passed.")

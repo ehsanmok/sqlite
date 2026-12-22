@@ -16,8 +16,74 @@ Coverage:
 """
 
 from std.testing import assert_equal, assert_true, assert_false
-from sqlite.db import Database
-from sqlite.orm import create_table, insert, query
+from sqlite import (
+    Database,
+    SqlCodec,
+    SqlValue,
+    Statement,
+    Table,
+    TableOptions,
+    create_table,
+    insert,
+    insert_many,
+    query,
+)
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0 zero-boilerplate structs & custom SqlCodec
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct PlainItem(Copyable, Movable):
+    """Zero-boilerplate model: NO Defaultable and NO manual copy constructor!"""
+
+    var id: Int
+    var sku: String
+    var qty: Int
+    var price: Float64
+    var note: Optional[String]
+
+
+@fieldwise_init
+struct AllNumericWidths(Copyable, Movable):
+    """Exercises all SIMD numeric widths via __extension SIMD: SqlCodec."""
+
+    var i8: Int8
+    var i16: Int16
+    var i32: Int32
+    var i64: Int64
+    var u8: UInt8
+    var u16: UInt16
+    var u32: UInt32
+    var f32: Float32
+    var f64: Float64
+
+
+@fieldwise_init
+struct Email(Copyable, Equatable, Movable, SqlCodec):
+    """Custom user type conforming directly to SqlCodec."""
+
+    var address: String
+
+    @staticmethod
+    def sql_column_type() -> StaticString:
+        return "TEXT"
+
+    def bind_sql(self, stmt: Statement, idx: Int) raises:
+        stmt.bind_text(idx, self.address)
+
+    @staticmethod
+    def decode_sql(stmt: Statement, col: Int) raises -> Self:
+        return Self(address=stmt.column_text(col))
+
+
+@fieldwise_init
+struct Account(Copyable, Movable):
+    var id: Int
+    var email: Email
+    var backup_email: Optional[Email]
 
 
 # ---------------------------------------------------------------------------
@@ -26,7 +92,7 @@ from sqlite.orm import create_table, insert, query
 
 
 @fieldwise_init
-struct Person(Defaultable, Copyable):
+struct Person(Copyable, Defaultable):
     """Struct with all primitive field types."""
 
     var name: String
@@ -48,7 +114,7 @@ struct Person(Defaultable, Copyable):
 
 
 @fieldwise_init
-struct Record(Defaultable, Copyable):
+struct Record(Copyable, Defaultable):
     """Struct with Optional fields (Integer and String)."""
 
     var label: String
@@ -67,7 +133,7 @@ struct Record(Defaultable, Copyable):
 
 
 @fieldwise_init
-struct Metrics(Defaultable, Copyable):
+struct Metrics(Copyable, Defaultable):
     """Struct with Optional Float64 and Optional Bool fields."""
 
     var tag: String
@@ -86,7 +152,7 @@ struct Metrics(Defaultable, Copyable):
 
 
 @fieldwise_init
-struct Sensor(Defaultable, Copyable):
+struct Sensor(Copyable, Defaultable):
     """Struct with a Float32 field to verify REAL column mapping."""
 
     var name: String
@@ -102,7 +168,7 @@ struct Sensor(Defaultable, Copyable):
 
 
 @fieldwise_init
-struct Block(Defaultable, Copyable):
+struct Block(Copyable, Defaultable):
     """Struct with ``List[UInt8]`` BLOB fields (regression for issue #1)."""
 
     var is_transfer: Bool
@@ -124,7 +190,7 @@ struct Block(Defaultable, Copyable):
 
 
 @fieldwise_init
-struct Attachment(Defaultable, Copyable):
+struct Attachment(Copyable, Defaultable):
     """Struct with an ``Optional[List[UInt8]]`` BLOB field."""
 
     var name: String
@@ -164,9 +230,17 @@ def test_multiple_tables() raises:
     create_table[Record](db, "records")
     create_table[Metrics](db, "metrics")
 
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
-    insert[Record](db, "records", Record(label="r1", value=Optional[Int](1), note=None))
-    insert[Metrics](db, "metrics", Metrics(tag="x", rating=None, enabled=Optional[Bool](True)))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
+    insert[Record](
+        db, "records", Record(label="r1", value=Optional[Int](1), note=None)
+    )
+    insert[Metrics](
+        db,
+        "metrics",
+        Metrics(tag="x", rating=None, enabled=Optional[Bool](True)),
+    )
 
     assert_equal(len(query[Person](db, "persons")), 1)
     assert_equal(len(query[Record](db, "records")), 1)
@@ -182,7 +256,9 @@ def test_insert_one_row() raises:
     """Inserting one row succeeds without error."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
 
 
 def test_query_empty_table() raises:
@@ -197,7 +273,9 @@ def test_insert_query_roundtrip() raises:
     """Round-trip: inserted values are returned unchanged by query."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(len(rows), 1)
@@ -212,9 +290,15 @@ def test_insert_multiple_rows() raises:
     """Multiple inserts are all retrievable."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
-    insert[Person](db, "persons", Person(name="Bob", age=25, score=7.2, active=False))
-    insert[Person](db, "persons", Person(name="Carol", age=40, score=8.8, active=True))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="Bob", age=25, score=7.2, active=False)
+    )
+    insert[Person](
+        db, "persons", Person(name="Carol", age=40, score=8.8, active=True)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(len(rows), 3)
@@ -229,7 +313,9 @@ def test_empty_string_field() raises:
     """An empty String field round-trips as empty string."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="", age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="", age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].name, "")
@@ -240,18 +326,23 @@ def test_unicode_string_field() raises:
     var db = Database(":memory:")
     create_table[Person](db, "persons")
     var unicode_name = "Ångström 日本語 🔥"
-    insert[Person](db, "persons", Person(name=unicode_name, age=1, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name=unicode_name, age=1, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].name, unicode_name)
 
 
 def test_string_with_single_quote() raises:
-    """A String containing single-quote characters round-trips (injection safe)."""
+    """A String containing single-quote characters round-trips (injection safe).
+    """
     var db = Database(":memory:")
     create_table[Person](db, "persons")
     var tricky = "O'Brien'; DROP TABLE persons; --"
-    insert[Person](db, "persons", Person(name=tricky, age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name=tricky, age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].name, tricky, "SQL injection chars must round-trip")
@@ -262,7 +353,9 @@ def test_string_with_newline() raises:
     var db = Database(":memory:")
     create_table[Person](db, "persons")
     var multiline = "first line\nsecond line\nthird line"
-    insert[Person](db, "persons", Person(name=multiline, age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name=multiline, age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].name, multiline)
@@ -275,7 +368,9 @@ def test_large_string_field() raises:
     var big = String()
     for _ in range(2000):
         big += "Z"
-    insert[Person](db, "persons", Person(name=big, age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name=big, age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].name.byte_length(), 2000)
@@ -291,7 +386,9 @@ def test_zero_int_field() raises:
     """Integer field value 0 round-trips correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="zero", age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="zero", age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].age, 0)
@@ -301,7 +398,9 @@ def test_negative_int_field() raises:
     """Negative integer field round-trips correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="neg", age=-42, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="neg", age=-42, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].age, -42)
@@ -312,7 +411,11 @@ def test_large_positive_int_field() raises:
     var db = Database(":memory:")
     create_table[Person](db, "persons")
     var big_age = 9_223_372_036_854_775_806
-    insert[Person](db, "persons", Person(name="bigint", age=big_age, score=0.0, active=False))
+    insert[Person](
+        db,
+        "persons",
+        Person(name="bigint", age=big_age, score=0.0, active=False),
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].age, big_age)
@@ -323,7 +426,11 @@ def test_large_negative_int_field() raises:
     var db = Database(":memory:")
     create_table[Person](db, "persons")
     var neg_big = -9_223_372_036_854_775_807
-    insert[Person](db, "persons", Person(name="neglarge", age=neg_big, score=0.0, active=False))
+    insert[Person](
+        db,
+        "persons",
+        Person(name="neglarge", age=neg_big, score=0.0, active=False),
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].age, neg_big)
@@ -338,7 +445,9 @@ def test_float_zero_roundtrip() raises:
     """Float64 field value 0.0 round-trips correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="fzero", age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="fzero", age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(rows[0].score, 0.0)
@@ -348,7 +457,9 @@ def test_float_negative_roundtrip() raises:
     """Negative Float64 field round-trips correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="fneg", age=0, score=-273.15, active=False))
+    insert[Person](
+        db, "persons", Person(name="fneg", age=0, score=-273.15, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     var diff = rows[0].score - (-273.15)
@@ -366,7 +477,9 @@ def test_float32_field() raises:
     assert_equal(rows[0].name, "s1")
     # Float32 → Float64 → Float32 loses some precision; use approximate comparison.
     var diff = Float64(rows[0].reading) - Float64(Float32(3.14))
-    assert_true(diff < 0.001 and diff > -0.001, "Float32 round-trip precision lost")
+    assert_true(
+        diff < 0.001 and diff > -0.001, "Float32 round-trip precision lost"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +491,9 @@ def test_bool_true_roundtrip() raises:
     """Bool=True is stored as 1 and restored as True."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="tr", age=0, score=0.0, active=True))
+    insert[Person](
+        db, "persons", Person(name="tr", age=0, score=0.0, active=True)
+    )
 
     var rows = query[Person](db, "persons")
     assert_true(rows[0].active, "active should be True")
@@ -388,7 +503,9 @@ def test_bool_false_roundtrip() raises:
     """Bool=False is stored as 0 and restored as False."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="fa", age=0, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="fa", age=0, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_false(rows[0].active, "active should be False")
@@ -398,8 +515,12 @@ def test_bool_both_values() raises:
     """Inserting rows with True and False active preserves both values."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="t", age=1, score=0.0, active=True))
-    insert[Person](db, "persons", Person(name="f", age=2, score=0.0, active=False))
+    insert[Person](
+        db, "persons", Person(name="t", age=1, score=0.0, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="f", age=2, score=0.0, active=False)
+    )
 
     var rows = query[Person](db, "persons")
     assert_equal(len(rows), 2)
@@ -431,8 +552,9 @@ def test_optional_fields_some() raises:
     var db = Database(":memory:")
     create_table[Record](db, "records")
     insert[Record](
-        db, "records",
-        Record(label="r", value=Optional[Int](42), note=Optional[String]("hi"))
+        db,
+        "records",
+        Record(label="r", value=Optional[Int](42), note=Optional[String]("hi")),
     )
 
     var rows = query[Record](db, "records")
@@ -446,7 +568,9 @@ def test_optional_int_zero() raises:
     """Optional[Int](0) round-trips as Some(0), not None."""
     var db = Database(":memory:")
     create_table[Record](db, "records")
-    insert[Record](db, "records", Record(label="z", value=Optional[Int](0), note=None))
+    insert[Record](
+        db, "records", Record(label="z", value=Optional[Int](0), note=None)
+    )
 
     var rows = query[Record](db, "records")
     assert_true(Bool(rows[0].value), "Optional[Int](0) should be Some")
@@ -457,7 +581,9 @@ def test_optional_int_negative() raises:
     """Optional[Int](-7) round-trips correctly."""
     var db = Database(":memory:")
     create_table[Record](db, "records")
-    insert[Record](db, "records", Record(label="n", value=Optional[Int](-7), note=None))
+    insert[Record](
+        db, "records", Record(label="n", value=Optional[Int](-7), note=None)
+    )
 
     var rows = query[Record](db, "records")
     assert_equal(rows[0].value.value(), -7)
@@ -468,8 +594,7 @@ def test_optional_string_empty() raises:
     var db = Database(":memory:")
     create_table[Record](db, "records")
     insert[Record](
-        db, "records",
-        Record(label="e", value=None, note=Optional[String](""))
+        db, "records", Record(label="e", value=None, note=Optional[String](""))
     )
 
     var rows = query[Record](db, "records")
@@ -482,21 +607,26 @@ def test_optional_float_some() raises:
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
     insert[Metrics](
-        db, "metrics",
-        Metrics(tag="pi", rating=Optional[Float64](3.14159), enabled=None)
+        db,
+        "metrics",
+        Metrics(tag="pi", rating=Optional[Float64](3.14159), enabled=None),
     )
 
     var rows = query[Metrics](db, "metrics")
     assert_true(Bool(rows[0].rating), "rating should be Some")
     var diff = rows[0].rating.value() - 3.14159
-    assert_true(diff < 0.00001 and diff > -0.00001, "Float64 optional precision lost")
+    assert_true(
+        diff < 0.00001 and diff > -0.00001, "Float64 optional precision lost"
+    )
 
 
 def test_optional_float_none() raises:
     """Optional[Float64] set to None is stored as NULL."""
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
-    insert[Metrics](db, "metrics", Metrics(tag="none", rating=None, enabled=None))
+    insert[Metrics](
+        db, "metrics", Metrics(tag="none", rating=None, enabled=None)
+    )
 
     var rows = query[Metrics](db, "metrics")
     assert_false(Bool(rows[0].rating), "rating should be None")
@@ -507,8 +637,9 @@ def test_optional_bool_true() raises:
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
     insert[Metrics](
-        db, "metrics",
-        Metrics(tag="bt", rating=None, enabled=Optional[Bool](True))
+        db,
+        "metrics",
+        Metrics(tag="bt", rating=None, enabled=Optional[Bool](True)),
     )
 
     var rows = query[Metrics](db, "metrics")
@@ -521,8 +652,9 @@ def test_optional_bool_false() raises:
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
     insert[Metrics](
-        db, "metrics",
-        Metrics(tag="bf", rating=None, enabled=Optional[Bool](False))
+        db,
+        "metrics",
+        Metrics(tag="bf", rating=None, enabled=Optional[Bool](False)),
     )
 
     var rows = query[Metrics](db, "metrics")
@@ -534,7 +666,9 @@ def test_all_optionals_none() raises:
     """A row with every Optional field set to None is retrieved correctly."""
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
-    insert[Metrics](db, "metrics", Metrics(tag="all-none", rating=None, enabled=None))
+    insert[Metrics](
+        db, "metrics", Metrics(tag="all-none", rating=None, enabled=None)
+    )
 
     var rows = query[Metrics](db, "metrics")
     assert_equal(rows[0].tag, "all-none")
@@ -547,8 +681,13 @@ def test_all_optionals_some() raises:
     var db = Database(":memory:")
     create_table[Metrics](db, "metrics")
     insert[Metrics](
-        db, "metrics",
-        Metrics(tag="all-some", rating=Optional[Float64](1.0), enabled=Optional[Bool](True))
+        db,
+        "metrics",
+        Metrics(
+            tag="all-some",
+            rating=Optional[Float64](1.0),
+            enabled=Optional[Bool](True),
+        ),
     )
 
     var rows = query[Metrics](db, "metrics")
@@ -644,10 +783,14 @@ def test_query_where_clause() raises:
     """WHERE clause filters results correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
-    insert[Person](db, "persons", Person(name="Bob", age=25, score=7.2, active=False))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="Bob", age=25, score=7.2, active=False)
+    )
 
-    var rows = query[Person](db, "persons", where="age > 28")
+    var rows = query[Person](db, "persons", where_clause="age > 28")
     assert_equal(len(rows), 1)
     assert_equal(rows[0].name, "Alice")
 
@@ -656,9 +799,11 @@ def test_query_where_filters_all() raises:
     """WHERE that matches nothing returns an empty list."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
 
-    var rows = query[Person](db, "persons", where="age > 100")
+    var rows = query[Person](db, "persons", where_clause="age > 100")
     assert_equal(len(rows), 0)
 
 
@@ -666,10 +811,14 @@ def test_query_where_matches_all() raises:
     """WHERE that matches all rows returns the full list."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
-    insert[Person](db, "persons", Person(name="Bob", age=25, score=7.2, active=False))
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="Bob", age=25, score=7.2, active=False)
+    )
 
-    var rows = query[Person](db, "persons", where="age >= 0")
+    var rows = query[Person](db, "persons", where_clause="age >= 0")
     assert_equal(len(rows), 2)
 
 
@@ -677,11 +826,17 @@ def test_query_order_by_name() raises:
     """ORDER BY in the WHERE parameter sorts results correctly."""
     var db = Database(":memory:")
     create_table[Person](db, "persons")
-    insert[Person](db, "persons", Person(name="Carol", age=40, score=8.8, active=True))
-    insert[Person](db, "persons", Person(name="Alice", age=30, score=9.5, active=True))
-    insert[Person](db, "persons", Person(name="Bob", age=25, score=7.2, active=False))
+    insert[Person](
+        db, "persons", Person(name="Carol", age=40, score=8.8, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="Alice", age=30, score=9.5, active=True)
+    )
+    insert[Person](
+        db, "persons", Person(name="Bob", age=25, score=7.2, active=False)
+    )
 
-    var rows = query[Person](db, "persons", where="1=1 ORDER BY name")
+    var rows = query[Person](db, "persons", where_clause="1=1 ORDER BY name")
     assert_equal(rows[0].name, "Alice")
     assert_equal(rows[1].name, "Bob")
     assert_equal(rows[2].name, "Carol")
@@ -699,7 +854,8 @@ def test_bulk_insert_50_rows() raises:
 
     for i in range(50):
         insert[Person](
-            db, "persons",
+            db,
+            "persons",
             Person(
                 name="user_" + String(i),
                 age=i,
@@ -719,12 +875,248 @@ def test_bulk_insert_count_active() raises:
 
     for i in range(50):
         insert[Person](
-            db, "persons",
+            db,
+            "persons",
             Person(name=String(i), age=i, score=0.0, active=(i % 2 == 0)),
         )
 
-    var active_rows = query[Person](db, "persons", where="active = 1")
+    var active_rows = query[Person](db, "persons", where_clause="active = 1")
     assert_equal(len(active_rows), 25)
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0 ORM: zero-boilerplate, all widths, custom SqlCodec, Table[T], Query[T]
+# ---------------------------------------------------------------------------
+
+
+def test_zero_boilerplate_struct_and_table_crud() raises:
+    """Table[T] works on structs without Defaultable or manual copy ctors."""
+    var db = Database.in_memory()
+    var items = Table[PlainItem](
+        db,
+        "items",
+        TableOptions(primary_key="id").with_unique("sku"),
+    )
+    items.create()
+    items.create_index("idx_items_qty", "qty")
+    var idx_cols = List[String]()
+    idx_cols.append("sku")
+    idx_cols.append("qty")
+    items.create_composite_index("idx_items_sku_qty", idx_cols^)
+
+    var r1 = items.insert(
+        PlainItem(
+            id=1, sku="A-100", qty=10, price=9.99, note=Optional[String]("ok")
+        )
+    )
+    assert_equal(r1, 1)
+
+    # Batch insert_many inside a single transaction.
+    var batch = List[PlainItem]()
+    batch.append(PlainItem(id=2, sku="B-200", qty=5, price=19.5, note=None))
+    batch.append(
+        PlainItem(
+            id=3, sku="C-300", qty=20, price=4.25, note=Optional[String]("bulk")
+        )
+    )
+    assert_equal(items.insert_many(batch), 2)
+    assert_equal(items.count(), 3)
+    assert_true(items.exists(1))
+    assert_false(items.exists(999))
+
+    # find_by_id
+    var found = items.find_by_id(2)
+    assert_true(Bool(found))
+    assert_equal(found.value().sku, "B-200")
+    assert_false(Bool(found.value().note))
+
+    # update_by_id
+    assert_equal(
+        items.update_by_id(
+            2,
+            PlainItem(
+                id=2,
+                sku="B-200",
+                qty=99,
+                price=19.5,
+                note=Optional[String]("restocked"),
+            ),
+        ),
+        1,
+    )
+    var updated = items.find_by_id(2).value().copy()
+    assert_equal(updated.qty, 99)
+    assert_equal(updated.note.value(), "restocked")
+
+    # upsert (updates existing id=1 and inserts new id=4)
+    _ = items.upsert(PlainItem(id=1, sku="A-100", qty=50, price=8.0, note=None))
+    _ = items.upsert(
+        PlainItem(id=4, sku="D-400", qty=1, price=100.0, note=None)
+    )
+    assert_equal(items.find_by_id(1).value().qty, 50)
+    assert_equal(items.count(), 4)
+
+    # delete_by_id
+    assert_equal(items.delete_by_id(4), 1)
+    assert_false(Bool(items.find_by_id(4)))
+    assert_equal(items.count(), 3)
+
+    # insert_many nested inside an existing transaction (uses savepoint).
+    with db.transaction():
+        var extra = List[PlainItem]()
+        extra.append(PlainItem(id=5, sku="E-500", qty=7, price=1.0, note=None))
+        assert_equal(items.insert_many(extra), 1)
+    assert_equal(items.count(), 4)
+
+    # drop
+    items.drop()
+
+
+def test_all_numeric_widths_roundtrip() raises:
+    """All Int8..64, UInt8..32, Float32, Float64 round-trip cleanly."""
+    var db = Database.in_memory()
+    var tbl = Table[AllNumericWidths](db, "nums")
+    tbl.create()
+    _ = tbl.insert(
+        AllNumericWidths(
+            i8=Int8(-120),
+            i16=Int16(-32000),
+            i32=Int32(-2000000000),
+            i64=Int64(9_000_000_000_000),
+            u8=UInt8(250),
+            u16=UInt16(65000),
+            u32=UInt32(4_000_000_000),
+            f32=Float32(1.5),
+            f64=Float64(2.718281828459),
+        )
+    )
+    var rows = tbl.all()
+    assert_equal(len(rows), 1)
+    assert_equal(rows[0].i8, Int8(-120))
+    assert_equal(rows[0].i16, Int16(-32000))
+    assert_equal(rows[0].i32, Int32(-2000000000))
+    assert_equal(rows[0].i64, Int64(9_000_000_000_000))
+    assert_equal(rows[0].u8, UInt8(250))
+    assert_equal(rows[0].u16, UInt16(65000))
+    assert_equal(rows[0].u32, UInt32(4_000_000_000))
+    assert_equal(rows[0].f32, Float32(1.5))
+    assert_true(rows[0].f64 > 2.71828 and rows[0].f64 < 2.71829)
+
+
+def test_custom_sql_codec_and_optional() raises:
+    """Custom SqlCodec types and Optional[CustomCodec] round-trip seamlessly."""
+    var db = Database.in_memory()
+    var accounts = Table[Account](
+        db, "accounts", TableOptions(primary_key="id")
+    )
+    accounts.create()
+
+    _ = accounts.insert(
+        Account(
+            id=1,
+            email=Email("alice@example.com"),
+            backup_email=Optional[Email](Email("alice+bak@example.com")),
+        )
+    )
+    _ = accounts.insert(
+        Account(
+            id=2,
+            email=Email("bob@example.com"),
+            backup_email=None,
+        )
+    )
+
+    var a1 = accounts.find_by_id(1).value().copy()
+    assert_equal(a1.email.address, "alice@example.com")
+    assert_true(Bool(a1.backup_email))
+    assert_equal(a1.backup_email.value().address, "alice+bak@example.com")
+
+    var a2 = accounts.find_by_id(2).value().copy()
+    assert_equal(a2.email.address, "bob@example.com")
+    assert_false(Bool(a2.backup_email))
+
+
+def test_fluent_query_builder_and_injection_safety() raises:
+    """Query[T] supports parameterized filters, ordering, paging, delete, and is injection-safe.
+    """
+    var db = Database.in_memory()
+    var items = Table[PlainItem](db, "items", TableOptions(primary_key="id"))
+    items.create()
+
+    var batch = List[PlainItem]()
+    batch.append(
+        PlainItem(
+            id=1, sku="apple", qty=10, price=1.5, note=Optional[String]("fresh")
+        )
+    )
+    batch.append(PlainItem(id=2, sku="apricot", qty=20, price=2.5, note=None))
+    batch.append(
+        PlainItem(
+            id=3,
+            sku="banana",
+            qty=30,
+            price=0.75,
+            note=Optional[String]("ripe"),
+        )
+    )
+    batch.append(PlainItem(id=4, sku="cherry", qty=40, price=5.0, note=None))
+    _ = items.insert_many(batch)
+
+    # where_gte + where_lt + order_by desc + limit + offset
+    var page = (
+        items.select()
+        .where_gte("qty", 10)
+        .where_lte("qty", 40)
+        .where_ne("sku", "banana")
+        .order_by("qty", desc=True)
+        .limit(2)
+        .offset(1)
+        .all()
+    )
+    assert_equal(len(page), 2)
+    assert_equal(page[0].sku, "apricot")
+    assert_equal(page[1].sku, "apple")
+
+    # where_like + first()
+    var starts_ap = items.select().where_like("sku", "ap%").order_by("id").all()
+    assert_equal(len(starts_ap), 2)
+    assert_equal(
+        items.select()
+        .where_like("sku", "ap%")
+        .order_by("id")
+        .first()
+        .value()
+        .sku,
+        "apple",
+    )
+
+    # where_is_null / where_is_not_null
+    assert_equal(items.select().where_is_null("note").count(), 2)
+    assert_equal(items.select().where_is_not_null("note").count(), 2)
+
+    # where_in / where_in_text
+    var ids = List[Int]()
+    ids.append(1)
+    ids.append(3)
+    assert_equal(items.select().where_in("id", ids).count(), 2)
+
+    var skus = List[String]()
+    skus.append("cherry")
+    assert_true(items.select().where_in_text("sku", skus).exists())
+
+    # Empty IN list matches 0 rows cleanly.
+    var empty_ids = List[Int]()
+    assert_equal(items.select().where_in("id", empty_ids).count(), 0)
+
+    # SQL-injection safety in Query[T] values
+    var payload = "' OR 1=1; DROP TABLE items; --"
+    assert_equal(items.select().where_eq("sku", payload).count(), 0)
+    assert_equal(items.count(), 4)
+
+    # Parameterized bulk delete via Query[T]
+    var deleted = items.select().where_gt("qty", 25).delete()
+    assert_equal(deleted, 2)
+    assert_equal(items.count(), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -838,5 +1230,15 @@ def main() raises:
     print("test_bulk_insert_50_rows             PASSED")
     test_bulk_insert_count_active()
     print("test_bulk_insert_count_active        PASSED")
+
+    # v0.3.0 ORM
+    test_zero_boilerplate_struct_and_table_crud()
+    print("test_zero_boilerplate_struct_and_table_crud PASSED")
+    test_all_numeric_widths_roundtrip()
+    print("test_all_numeric_widths_roundtrip    PASSED")
+    test_custom_sql_codec_and_optional()
+    print("test_custom_sql_codec_and_optional   PASSED")
+    test_fluent_query_builder_and_injection_safety()
+    print("test_fluent_query_builder_and_injection_safety PASSED")
 
     print("\nAll ORM tests passed.")

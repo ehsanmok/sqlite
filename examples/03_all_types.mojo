@@ -1,86 +1,74 @@
-"""Example 3 — All SQLite storage classes.
+"""Example 3 — All five SQLite storage classes (INTEGER, REAL, TEXT, BLOB, NULL).
 
-SQLite has five storage classes: NULL, INTEGER, REAL, TEXT, BLOB.
-sqlite exposes four of them (BLOB support is future work).
-
-This example:
-
-- Creates a table with one column of each supported type.
-- Inserts a row with values and a row with all NULLs.
-- Reads both rows back and verifies types via ``Row.is_null``.
-
-``Row`` column accessors always return a safe default (0, 0.0, or "")
-for columns that are NULL or of a different type; use ``is_null`` to
-distinguish genuine NULL from a zero value.
+Demonstrates binding and reading every SQLite storage class, inspecting column
+types via the ``ColumnType`` enum, and matching on the ``SqlValue`` union.
 """
 
-from sqlite.db import Database, Row
+from sqlite import Database, Row, SqlValue
+
+
+def _describe(val: SqlValue) -> String:
+    match val:
+        case SqlValue.Null():
+            return "NULL"
+        case SqlValue.Integer(v):
+            return "INT(" + String(v) + ")"
+        case SqlValue.Real(v):
+            return "REAL(" + String(v) + ")"
+        case SqlValue.Text(s):
+            return "TEXT(" + s + ")"
+        case SqlValue.Blob(b):
+            return "BLOB(" + String(len(b)) + " bytes)"
 
 
 def _print_row(row_num: Int, row: Row) raises:
-    """Print one row; show NULL explicitly for null columns."""
-    var id_s = "NULL" if row.is_null(0) else String(row.int_val(0))
-    var flag_s = "NULL" if row.is_null(1) else (
-        "true" if row.int_val(1) != 0 else "false"
-    )
-    var real_s = "NULL" if row.is_null(2) else String(row.float_val(2))
-    var text_s = "NULL" if row.is_null(3) else row.text_val(3)
     print(
         "row",
         row_num,
         "->",
-        "id=" + id_s,
-        "flag=" + flag_s,
-        "value=" + real_s,
-        "label=" + text_s,
+        "id=" + _describe(row.get("id")),
+        "flag=" + _describe(row.get("flag")),
+        "value=" + _describe(row.get("value")),
+        "label=" + _describe(row.get("label")),
+        "payload=" + _describe(row.get("payload")),
     )
 
 
 def main() raises:
-    var db = Database(":memory:")
-
-    # One column per storage class (BLOB omitted).
+    var db = Database.in_memory()
     db.execute(
         "CREATE TABLE samples ("
-        "  id    INTEGER,"  # maps to Int in Mojo
-        "  flag  INTEGER,"  # Bool stored as 0/1
-        "  value REAL,"  # maps to Float64
-        "  label TEXT"  # maps to String
+        "  id      INTEGER,"
+        "  flag    INTEGER,"
+        "  value   REAL,"
+        "  label   TEXT,"
+        "  payload BLOB"
         ")"
     )
 
-    # -----------------------------------------------------------------------
-    # Row with concrete values.
-    # -----------------------------------------------------------------------
-    var ins = db.prepare("INSERT INTO samples VALUES (?, ?, ?, ?)")
+    var payload = List[UInt8]()
+    payload.append(0xDE)
+    payload.append(0xAD)
+    payload.append(0xBE)
+    payload.append(0xEF)
 
+    var ins = db.prepare_cached("INSERT INTO samples VALUES (?, ?, ?, ?, ?)")
     ins.bind_int(1, 42)
-    ins.bind_int(2, 1)  # True -> 1
-    ins.bind_float(3, Float64(2.718281828))
+    ins.bind_bool(2, True)
+    ins.bind_float(3, 2.718281828)
     ins.bind_text(4, "Euler's number")
-    _ = ins.step()
+    ins.bind_blob(5, payload)
+    _ = ins.exec()
+
     ins.reset()
+    ins.clear_bindings()  # sets all 5 parameters to NULL
+    _ = ins.exec()
 
-    # -----------------------------------------------------------------------
-    # Row with all NULLs.
-    # -----------------------------------------------------------------------
-    ins.bind_null(1)
-    ins.bind_null(2)
-    ins.bind_null(3)
-    ins.bind_null(4)
-    _ = ins.step()
-
-    # -----------------------------------------------------------------------
-    # Read back both rows.
-    # -----------------------------------------------------------------------
-    var q = db.prepare("SELECT id, flag, value, label FROM samples")
-
+    var q = db.prepare_cached(
+        "SELECT id, flag, value, label, payload FROM samples"
+    )
     var row_num = 1
-    while True:
-        var maybe_row = q.step()
-        if not maybe_row:
-            break
-        ref row = maybe_row.value()
+    for row in q.rows():
         _print_row(row_num, row)
         row_num += 1
 

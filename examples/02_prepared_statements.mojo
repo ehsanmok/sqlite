@@ -1,90 +1,86 @@
-"""Example 2 — Prepared statements and parameter binding.
+"""Example 2 — Prepared statements, named parameters, and LRU caching.
 
 Demonstrates:
 
-- ``db.prepare`` to compile a statement once and run it many times.
-- ``bind_int``, ``bind_float``, ``bind_text``, ``bind_null`` (1-based indices).
-- ``stmt.reset()`` to re-execute the same statement with new values.
-- Why prepared statements are safer than string interpolation (SQL injection).
-
-The key rule: **parameters are 1-based** (matching the SQLite C API).
+- ``db.prepare_cached`` to reuse compiled statements from the LRU cache.
+- Positional (1-based) and named (``:name``, ``@name``, ``$name``) parameter binding.
+- ``stmt.reset()`` to re-execute the same statement across a batch.
+- ``for row in stmt.rows():`` lazy iteration with column-name access.
 """
 
-from sqlite.db import Database
+from sqlite import Database, SqlValue
 
 
 def main() raises:
-    var db = Database(":memory:")
+    var db = Database.in_memory()
     db.execute(
         "CREATE TABLE products ("
-        "  id    INTEGER,"
-        "  name  TEXT,"
-        "  price REAL,"
+        "  id    INTEGER PRIMARY KEY,"
+        "  name  TEXT NOT NULL,"
+        "  price REAL NOT NULL,"
         "  sku   TEXT"
-        ")"  # nullable
+        ")"
     )
 
-    # -----------------------------------------------------------------------
-    # Compile the INSERT once; bind and step for each row.
-    # -----------------------------------------------------------------------
-    var ins = db.prepare("INSERT INTO products VALUES (?, ?, ?, ?)")
+    # Named parameters for clarity.
+    var named_ins = db.prepare_cached(
+        "INSERT INTO products (id, name, price, sku) VALUES (:id, :name,"
+        " :price, :sku)"
+    )
+    named_ins.bind_named_int(":id", 1)
+    named_ins.bind_named_text(":name", "Widget")
+    named_ins.bind_named_float(":price", 9.99)
+    named_ins.bind_named_text(":sku", "WDG-001")
+    _ = named_ins.exec()
 
-    # Row 1: all fields present.
-    ins.bind_int(1, 1)
-    ins.bind_text(2, "Widget")
-    ins.bind_float(3, Float64(9.99))
-    ins.bind_text(4, "WDG-001")
-    _ = ins.step()
+    named_ins.reset()
+    named_ins.bind_named_int(":id", 2)
+    named_ins.bind_named_text(":name", "Gadget")
+    named_ins.bind_named_float(":price", 24.50)
+    named_ins.bind_named(":sku", SqlValue.Null())
+    _ = named_ins.exec()
 
-    # Reset clears bindings and rewinds the statement for re-use.
-    ins.reset()
-
-    # Row 2: sku is unknown — bind NULL explicitly.
-    ins.bind_int(1, 2)
-    ins.bind_text(2, "Gadget")
-    ins.bind_float(3, Float64(24.50))
-    ins.bind_null(4)
-    _ = ins.step()
-
-    ins.reset()
-
-    # Row 3: loop insertion to show the pattern at scale.
+    # Positional parameters in a loop inside a transaction.
     var names = List[String]()
     names.append("Alpha")
     names.append("Beta")
     names.append("Gamma")
 
-    for i in range(len(names)):
-        ins.bind_int(1, i + 3)
-        ins.bind_text(2, names[i])
-        ins.bind_float(3, Float64(i + 1) * 5.0)
-        ins.bind_null(4)  # no SKU for these
-        _ = ins.step()
-        ins.reset()
+    with db.transaction():
+        var ins = db.prepare_cached("INSERT INTO products VALUES (?, ?, ?, ?)")
+        for i in range(len(names)):
+            ins.bind_int(1, i + 3)
+            ins.bind_text_static(2, names[i])
+            ins.bind_float(3, Float64(i + 1) * 5.0)
+            ins.bind_null(4)
+            _ = ins.step_row()
+            ins.reset()
 
-    # -----------------------------------------------------------------------
-    # Query all rows.
-    # -----------------------------------------------------------------------
-    var q = db.prepare("SELECT id, name, price, sku FROM products ORDER BY id")
-
-    print("id | name   | price  | sku")
-    print("---+--------+--------+--------")
-
-    while True:
-        var maybe_row = q.step()
-        if not maybe_row:
-            break
-        ref row = maybe_row.value()
-
-        var sku = "NULL" if row.is_null(3) else row.text_val(3)
+    var q = db.prepare_cached(
+        "SELECT id, name, price, sku FROM products ORDER BY id"
+    )
+    print("id | name   | price | sku")
+    print("---+--------+-------+--------")
+    for row in q.rows():
+        var sku = "NULL" if row.is_null_by_name("sku") else row.text_by_name(
+            "sku"
+        )
         print(
-            row.int_val(0),
+            row.int_by_name("id"),
             "|",
-            row.text_val(1),
+            row.text_by_name("name"),
             "|",
-            row.float_val(2),
+            row.float_by_name("price"),
             "|",
             sku,
         )
 
+    print(
+        "Cache stats -> hits:",
+        db.cache_hits(),
+        "misses:",
+        db.cache_misses(),
+        "size:",
+        db.cache_size(),
+    )
     print("Done.")
