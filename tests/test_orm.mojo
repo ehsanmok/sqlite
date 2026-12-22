@@ -1119,6 +1119,130 @@ def test_fluent_query_builder_and_injection_safety() raises:
     assert_equal(items.count(), 2)
 
 
+def test_insert_many_multi_row_batches_and_edge_cases() raises:
+    var db = Database.in_memory()
+    var tbl = Table[PlainItem](db, "items", TableOptions(primary_key="id"))
+    tbl.create()
+
+    # Empty batch is a clean no-op.
+    assert_equal(tbl.insert_many(List[PlainItem]()), 0)
+    assert_equal(tbl.count(), 0)
+
+    # Exact batch size (128) + multi-batch with non-zero tail (300 total).
+    var batch1 = List[PlainItem](capacity=128)
+    for i in range(128):
+        batch1.append(
+            PlainItem(
+                id=i + 1,
+                sku="s_" + String(i + 1),
+                qty=i,
+                price=1.5,
+                note=None,
+            )
+        )
+    assert_equal(tbl.insert_many(batch1), 128)
+    assert_equal(tbl.count(), 128)
+
+    var batch2 = List[PlainItem](capacity=172)
+    for i in range(128, 300):
+        batch2.append(
+            PlainItem(
+                id=i + 1,
+                sku="s_" + String(i + 1),
+                qty=i,
+                price=2.5,
+                note=String("n_" + String(i)),
+            )
+        )
+    assert_equal(tbl.insert_many(batch2), 172)
+    assert_equal(tbl.count(), 300)
+
+    # Verify boundary rows across batch + tail.
+    assert_equal(tbl.find_by_id(1).value().sku, "s_1")
+    assert_equal(tbl.find_by_id(128).value().sku, "s_128")
+    assert_equal(tbl.find_by_id(129).value().note.value(), "n_128")
+    assert_equal(tbl.find_by_id(300).value().sku, "s_300")
+
+    # Small batch (<128) inside an active transaction participates cleanly.
+    var small = List[PlainItem]()
+    small.append(PlainItem(id=301, sku="s_301", qty=300, price=3.0, note=None))
+    small.append(PlainItem(id=302, sku="s_302", qty=301, price=3.0, note=None))
+    with db.transaction():
+        assert_equal(tbl.insert_many(small), 2)
+    assert_equal(tbl.count(), 302)
+
+
+def test_find_many_by_ids_chunked() raises:
+    var db = Database.in_memory()
+    var tbl = Table[PlainItem](db, "items", TableOptions(primary_key="id"))
+    tbl.create()
+
+    var rows = List[PlainItem](capacity=620)
+    for i in range(620):
+        rows.append(
+            PlainItem(
+                id=i + 1,
+                sku="sku_" + String(i + 1),
+                qty=i,
+                price=1.0,
+                note=None,
+            )
+        )
+    _ = tbl.insert_many(rows)
+
+    # Empty ID list returns empty without error.
+    assert_equal(len(tbl.find_many_by_ids(List[Int]())), 0)
+
+    # Request > 500 IDs (forces multi-chunk IN query) plus missing IDs.
+    var wanted = List[Int](capacity=555)
+    for i in range(550):
+        wanted.append(i + 1)
+    wanted.append(999999)
+    wanted.append(888888)
+    var found = tbl.find_many_by_ids(wanted)
+    assert_equal(len(found), 550)
+
+
+def test_streaming_model_iter_and_early_break() raises:
+    var db = Database.in_memory()
+    var tbl = Table[PlainItem](db, "items", TableOptions(primary_key="id"))
+    tbl.create()
+
+    var rows = List[PlainItem](capacity=25)
+    for i in range(25):
+        rows.append(
+            PlainItem(
+                id=i + 1,
+                sku="item_" + String(i + 1),
+                qty=i * 2,
+                price=1.0,
+                note=None,
+            )
+        )
+    _ = tbl.insert_many(rows)
+
+    # Full zero-List streaming scan via Table.iter()
+    var sum_qty = 0
+    var count = 0
+    for item in tbl.iter():
+        sum_qty += item.qty
+        count += 1
+    assert_equal(count, 25)
+    assert_equal(sum_qty, 24 * 25)
+
+    # Early break releases pooled statement cleanly back to cache
+    var seen = 0
+    for _ in tbl.select().where_gte("qty", 10).order_by("id").iter():
+        seen += 1
+        if seen == 3:
+            break
+    assert_equal(seen, 3)
+
+    # Capacity-hinted Table.all() and Query.all()
+    assert_equal(len(tbl.all(capacity_hint=25)), 25)
+    assert_equal(len(tbl.select().where_lt("qty", 10).all(capacity_hint=8)), 5)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1240,5 +1364,11 @@ def main() raises:
     print("test_custom_sql_codec_and_optional   PASSED")
     test_fluent_query_builder_and_injection_safety()
     print("test_fluent_query_builder_and_injection_safety PASSED")
+    test_insert_many_multi_row_batches_and_edge_cases()
+    print("test_insert_many_multi_row_batches_and_edge_cases PASSED")
+    test_find_many_by_ids_chunked()
+    print("test_find_many_by_ids_chunked        PASSED")
+    test_streaming_model_iter_and_early_break()
+    print("test_streaming_model_iter_and_early_break PASSED")
 
     print("\nAll ORM tests passed.")

@@ -1535,6 +1535,23 @@ def test_custom_scalar_udfs() raises:
     assert_true("negative input not allowed" in err_msg)
 
 
+def test_database_config_fast_memory() raises:
+    var db = Database(":memory:", config=DatabaseConfig.fast_memory())
+    db.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+    with db.transaction():
+        var s = db.prepare_cached("INSERT INTO kv VALUES (?, ?)")
+        for i in range(200):
+            s.bind_int(1, i)
+            s.bind_text_static(2, "val")
+            _ = s.step_row()
+            s.reset()
+    assert_equal(db.query_scalar_int("SELECT COUNT(*) FROM kv").value(), 200)
+    assert_equal(
+        db.query_scalar_text("PRAGMA locking_mode").value(), "exclusive"
+    )
+    assert_equal(db.query_scalar_text("PRAGMA journal_mode").value(), "off")
+
+
 # -----------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------
@@ -1731,5 +1748,7 @@ def main() raises:
     print("test_online_backup_oneshot_and_incremental PASSED")
     test_custom_scalar_udfs()
     print("test_custom_scalar_udfs                  PASSED")
+    test_database_config_fast_memory()
+    print("test_database_config_fast_memory         PASSED")
 
     print("\nAll db tests passed.")

@@ -36,14 +36,14 @@ def main() raises:
     var batch = List[User]()
     batch.append(User(1, "Ada Lovelace", "ada@example.com", True))
     batch.append(User(2, "Grace Hopper", "grace@example.com", True))
-    _ = users.insert_many(batch)                                     # 2.75M rows/s (:memory:) · 1.18M rows/s (WAL disk)
+    _ = users.insert_many(batch)                                     # 4.09M rows/s (:memory:) · 1.29M rows/s (WAL disk)
 
     var active = (
         users.select()
         .where_eq("active", True)
         .order_by("name")
         .all()
-    )                                                                # 3.90M rows/s direct MaybeUninit[T] decode
+    )                                                                # 6.27M rows/s direct MaybeUninit[T] decode (6.39M via .iter())
 
     with db.transaction(TransactionMode.Immediate) as tx:
         _ = users.upsert(User(2, "Grace Hopper", "grace@navy.mil", True))
@@ -106,13 +106,14 @@ Measured with `pixi run bench` (compiled via `mojo build`, x86_64 Linux, Mojo `1
 
 | Operation | Baseline pattern | `sqlite v0.3.0` fast path | Throughput | Speedup |
 |---|---|---|---:|---:|
-| **Point lookups** (20,000 queries) | `prepare()` + `Row` (`48.18 ms`) | `prepare_cached()` + `step_row()` + `span` (`7.22 ms`) | **2.77M ops/s** | **6.7x** |
-| **ORM bulk insert** (20,000 rows, `:memory:`) | Per-row `prepare()` + `step()` (`50.24 ms`) | `Table[T].insert_many()` (`7.29 ms`) | **2.75M rows/s** | **6.9x** |
-| **File-backed disk insert** | Default autocommit (`161 rows/s`) | `DatabaseConfig.fast_wal()` + `insert_many()` (`16.98 ms` / 20k) | **1.18M rows/s** | **7,277x** |
-| **ORM full-table scan** (50,000 rows) | `step()` + `Row` alloc (`27.69 ms`) | `Table[T].all()` direct `MaybeUninit[T]` (`12.82 ms`) | **3.90M rows/s** | **2.2x** |
-| **Wide TEXT scan** (50,000 × 104 B) | `step()` + `Row` + `String` (`16.10 ms`) | `step_row()` + zero-copy `column_text_span()` (`4.21 ms`) | **11.89M rows/s** | **3.8x** |
+| **Point lookups** (20,000 queries) | `prepare()` + `Row` (`45.81 ms`) | `prepare_cached()` + `step_row()` + `span` (`6.90 ms`) | **2.90M ops/s** | **6.6x** |
+| **ORM bulk insert** (20,000 rows, `:memory:`) | Per-row `prepare()` + `step()` (`49.63 ms`) | `Table[T].insert_many()` multi-`VALUES` (`4.89 ms`) | **4.09M rows/s** | **10.2x** *(1.39x C `-O3` 1-row!)* |
+| **File-backed disk insert** | Default autocommit (`170 rows/s`) | `DatabaseConfig.fast_wal()` + `insert_many()` (`15.47 ms` / 20k) | **1.29M rows/s** | **7,565x** |
+| **ORM full-table scan** (50,000 rows) | `step()` + `Row` alloc (`23.37 ms`) | `Table[T].all()` (`7.97 ms`) / `Table[T].iter()` (`7.83 ms`) | **6.27M / 6.39M rows/s** | **2.9x / 3.0x** *(4.3x Python)* |
+| **Wide TEXT scan** (50,000 × 104 B) | `step()` + `Row` + `String` (`13.48 ms`) | `step_row()` + zero-copy `column_text_span()` (`2.96 ms`) | **16.87M rows/s** | **4.5x** *(~100% C `-O3`)* |
+| **Pure-Mojo scalar SQL UDF** (50,000 calls) | Python `sqlite3` UDF (`8.03M calls/s`) | `register_scalar_fn` 8B `shared_ptr` trampoline (`1.62 ms`) | **30.81M calls/s** | **3.8x Python** *(32.5 ns/call)* |
 
-See [Performance](docs/performance.md) for methodology and optimization patterns.
+See [Performance](docs/performance.md) for head-to-head raw C `-O3` & Python `sqlite3` comparisons and hot-path guidelines.
 
 ## Documentation
 
@@ -147,7 +148,7 @@ Run any of the 10 self-contained examples via `pixi run example-01` .. `pixi run
 
 ```bash
 pixi run precompile-check  # verify warning-free compilation with -Werror
-pixi run tests             # run db, orm, and relations/migrations test suites (125 tests)
+pixi run tests             # run db, orm, and relations/migrations test suites (129 tests)
 pixi run test-fuzz         # run 16,500 property-based fuzz trials (mozz)
 pixi run examples          # run all 10 examples
 pixi run bench             # run compiled throughput benchmarks

@@ -16,9 +16,15 @@ from sqlite import (
     DatabaseConfig,
     Table,
     TableOptions,
+    UdfArgs,
+    UdfResult,
     has_many,
     preload_has_many,
 )
+
+
+def _udf_double(args: UdfArgs, result: UdfResult) raises:
+    result.set_int(args.int_arg(0) * 2)
 
 
 @fieldwise_init
@@ -240,17 +246,24 @@ def bench_orm_scan() raises:
         )
     var base_ns = perf_counter_ns() - t0
 
-    # v0.3.0: Table[T].all() (LRU cached + direct step_row -> MaybeUninit[T])
+    # v0.3.0: Table[T].all(capacity_hint=N) & Table[T].iter() streaming
     var t1 = perf_counter_ns()
-    var rows_fast = users.all()
+    var rows_fast = users.all(capacity_hint=N)
     var fast_ns = perf_counter_ns() - t1
+
+    var t2 = perf_counter_ns()
+    var stream_sum = 0
+    for u in users.iter():
+        stream_sum += u.id
+    var stream_ns = perf_counter_ns() - t2
 
     assert len(rows_base) == N
     assert len(rows_fast) == N
+    assert stream_sum == N * (N - 1) // 2
     print(
         "\n[3] ORM full-table scan ("
         + String(N)
-        + " rows -> List[BenchUser]):\n    v0.2.3 (step() + Row alloc):     "
+        + " rows -> BenchUser):\n    v0.2.3 (step() + Row alloc):     "
         + _fmt_ms(base_ns)
         + "  ("
         + _fmt_ops(N, base_ns)
@@ -258,8 +271,14 @@ def bench_orm_scan() raises:
         + _fmt_ms(fast_ns)
         + "  ("
         + _fmt_ops(N, fast_ns)
-        + ")\n    Speedup:                         "
+        + ")\n    v0.3.0 (Table.iter zero-List):   "
+        + _fmt_ms(stream_ns)
+        + "  ("
+        + _fmt_ops(N, stream_ns)
+        + ")\n    Speedup (all / iter):            "
         + _fmt_ratio(base_ns, fast_ns)
+        + " / "
+        + _fmt_ratio(base_ns, stream_ns)
     )
 
 
@@ -444,6 +463,38 @@ def bench_disk_wal_bulk_insert() raises:
     )
 
 
+def bench_scalar_udf() raises:
+    """7. Pure-Mojo scalar SQL UDF invoked 50,000 times inside SQLite."""
+    comptime N = 50_000
+    var db = Database(":memory:", config=DatabaseConfig.fast_memory())
+    db.execute("CREATE TABLE nums (v INTEGER PRIMARY KEY)")
+    with db.transaction():
+        var ins = db.prepare_cached("INSERT INTO nums VALUES (?)")
+        for i in range(N):
+            ins.bind_int(1, i)
+            _ = ins.step_row()
+            ins.reset()
+    db.register_scalar_fn[_udf_double]("double_int", n_args=1)
+
+    var s = db.prepare("SELECT SUM(double_int(v)) FROM nums")
+    var t0 = perf_counter_ns()
+    var res = 0
+    if s.step_row():
+        res = s.column_int(0)
+    var ns = perf_counter_ns() - t0
+
+    assert res == N * (N - 1)
+    print(
+        "\n[7] Pure-Mojo scalar SQL UDF ("
+        + String(N)
+        + " calls):\n    v0.3.0 (8B shared_ptr trampoline):"
+        + _fmt_ms(ns)
+        + "  ("
+        + _fmt_ops(N, ns)
+        + ")"
+    )
+
+
 def main() raises:
     print("================================================================")
     print("  sqlite v0.3.0 Performance Benchmark Suite")
@@ -454,4 +505,5 @@ def main() raises:
     bench_zero_copy_text_scan()
     bench_relations_n_plus_1_vs_preload()
     bench_disk_wal_bulk_insert()
+    bench_scalar_udf()
     print("\n================================================================")
