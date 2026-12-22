@@ -1,110 +1,121 @@
-"""SQLite bindings with morph ORM integration for Mojo.
+"""High-performance SQLite bindings and relational ORM for Mojo.
 
-``sqlite`` provides three layers of abstraction over the SQLite C library:
+``sqlite`` v0.3.0 provides three cleanly separated layers over ``libsqlite3``
+with **zero external Mojo dependencies**:
 
-**Layer 1, FFI** (``sqlite.ffi``): raw ``sqlite3_*`` wrappers with
-handles stored as ``Int``.  Not intended for direct use.
-
-**Layer 2, Safe API** (``sqlite.db``): ``Database``, ``Statement``,
-``Row``, and ``Transaction`` structs that own their handles and clean up on
-destruction.
-
-**Layer 3, ORM** (``sqlite.orm``): ``create_table``, ``insert``, and
-``query`` generic functions that use compile-time reflection (via
-`morph <https://github.com/ehsanmok/morph>`_) to map Mojo structs directly to
-SQLite tables.
+- **Layer 1, Zero-Copy FFI** (``sqlite.ffi``, ``sqlite.error``): runtime-loaded
+  ``libsqlite3`` symbol table cached once per process, zero-copy ``StringSpan``
+  / ``Span[UInt8]`` bindings, ``SQLITE_STATIC`` fast paths, O(1)
+  ``column_bytes`` text decoding, and structured ``SqliteError`` codes.
+- **Layer 2, Safe Core API** (``sqlite.db``, ``sqlite.tx``, ``sqlite.value``,
+  ``sqlite.cache``, ``sqlite.backup``, ``sqlite.udf``): ``Database`` with an
+  integrated re-entrant LRU statement cache, ``DatabaseConfig`` WAL presets,
+  native ``union SqlValue``, ``Statement`` with named parameters and lazy
+  ``rows()`` iteration, origin-bound ``with db.transaction() as tx:`` +
+  nested ``Savepoint``s, online ``Backup``, and custom scalar SQL UDFs.
+- **Layer 3, Relational ORM** (``sqlite.orm``): zero-boilerplate compile-time
+  reflection via Mojo 1.3 ``reflect[T]`` + ``__extension`` (``Table[T]``,
+  fluent parameterized ``Query[T]``, ``insert_many``, ``upsert``, ``SqlCodec``
+  custom types, N+1-free ``preload_has_many`` / ``preload_belongs_to`` /
+  ``inner_join``, and transactional versioned ``Migrator``).
 
 ## Quick Start
 
 ```mojo
-from sqlite import Database, create_table, insert, query
+from sqlite import Database, Table, TableOptions
 
 @fieldwise_init
-struct Person(Defaultable, Movable):
+struct User(Copyable, Movable):
+    var id: Int
     var name: String
     var age: Int
-    var score: Float64
-
-    def __init__(out self):
-        self.name = ""
-        self.age = 0
-        self.score = 0.0
 
 def main() raises:
-    var db = Database(":memory:")
-    create_table[Person](db, "people")
-    insert[Person](db, "people", Person(name="Alice", age=30, score=9.5))
-    insert[Person](db, "people", Person(name="Bob",   age=25, score=7.2))
+    var db = Database.in_memory()
+    var users = Table[User](db, "users", TableOptions(primary_key="id"))
+    users.create()
 
-    var rows = query[Person](db, "people")
-    for i in range(len(rows)):
-        print(rows[i].name, rows[i].age, rows[i].score)
-```
-
-## Transaction API: context manager (recommended)
-
-``db.transaction()`` supports Mojo's ``with`` statement.  The ``with`` block
-auto-commits on clean exit and auto-rolls back (re-raising) if any statement
-raises, identical to Python's ``with conn:`` pattern.
-
-```mojo
-from sqlite import Database
-
-def transfer(db: Database, from_id: Int, to_id: Int, amount: Int) raises:
     with db.transaction():
-        db.execute(
-            "UPDATE accounts SET balance = balance - "
-            + String(amount) + " WHERE id = " + String(from_id)
-        )
-        db.execute(
-            "UPDATE accounts SET balance = balance + "
-            + String(amount) + " WHERE id = " + String(to_id)
-        )
-    # -> COMMIT on success; ROLLBACK + re-raise if either UPDATE failed
-```
+        _ = users.insert(User(id=1, name="Alice", age=30))
+        _ = users.insert(User(id=2, name="Bob", age=25))
 
-For fine-grained control (conditional rollback without raising, multiple
-commit points), use the ``var tx`` manual form.  Note: Mojo's
-``with``/``__exit__`` protocol requires a non-consuming ``__enter__``, so
-``with ... as tx:`` would bind ``tx`` to ``None``, so use ``var tx`` instead:
-
-```mojo
-var tx = db.transaction()   # BEGIN
-db.execute("INSERT ...")
-if some_condition:
-    tx.rollback()           # abort without raising
-    return
-tx.commit()                 # explicit COMMIT
-```
-
-## Raw statement API
-
-```mojo
-from sqlite import Database
-
-var db = Database(":memory:")
-db.execute("CREATE TABLE t (id INTEGER, label TEXT)")
-var stmt = db.prepare("INSERT INTO t VALUES (?, ?)")
-stmt.bind_int(1, 42)
-stmt.bind_text(2, "hello")
-_ = stmt.step()
-
-var q = db.prepare("SELECT id, label FROM t")
-while True:
-    var row = q.step()
-    if not row:
-        break
-    print(row.value().int_val(0), row.value().text_val(1))
+    var adults = users.select().where_gte("age", 28).order_by("name").all()
+    for i in range(len(adults)):
+        print(adults[i].name, adults[i].age)
 ```
 """
 
-from .db import Database, Statement, Row, Transaction
-from .ffi import (
+from .backup import Backup
+from .cache import StatementCache
+from .db import Database, DatabaseConfig, Row, RowIter, Statement
+from .error import (
+    ColumnType,
+    SqliteError,
+    SQLITE_OK,
+    SQLITE_ERROR,
+    SQLITE_BUSY,
+    SQLITE_LOCKED,
+    SQLITE_READONLY,
+    SQLITE_IOERR,
+    SQLITE_CORRUPT,
+    SQLITE_FULL,
+    SQLITE_CANTOPEN,
+    SQLITE_CONSTRAINT,
+    SQLITE_CONSTRAINT_CHECK,
+    SQLITE_CONSTRAINT_FOREIGNKEY,
+    SQLITE_CONSTRAINT_NOTNULL,
+    SQLITE_CONSTRAINT_PRIMARYKEY,
+    SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_MISMATCH,
+    SQLITE_MISUSE,
+    SQLITE_RANGE,
+    SQLITE_ROW,
+    SQLITE_DONE,
     SQLITE_OPEN_READONLY,
     SQLITE_OPEN_READWRITE,
     SQLITE_OPEN_CREATE,
     SQLITE_OPEN_URI,
+    SQLITE_OPEN_MEMORY,
     SQLITE_OPEN_NOMUTEX,
     SQLITE_OPEN_FULLMUTEX,
+    SQLITE_OPEN_SHAREDCACHE,
+    SQLITE_OPEN_PRIVATECACHE,
+    SQLITE_OPEN_NOFOLLOW,
+    SQLITE_PREPARE_PERSISTENT,
+    SQLITE_INTEGER,
+    SQLITE_FLOAT,
+    SQLITE_TEXT,
+    SQLITE_BLOB,
+    SQLITE_NULL,
 )
-from .orm import create_table, insert, query
+from .orm import (
+    ForeignKey,
+    IndexDef,
+    JoinedRow,
+    Migration,
+    Migrator,
+    OnDelete,
+    Query,
+    SqlCodec,
+    Table,
+    TableOptions,
+    belongs_to,
+    create_table,
+    has_many,
+    inner_join,
+    insert,
+    insert_many,
+    preload_belongs_to,
+    preload_has_many,
+    query,
+    table,
+)
+from .tx import (
+    Savepoint,
+    SavepointControl,
+    Transaction,
+    TransactionMode,
+    TxControl,
+)
+from .udf import ScalarUdfFn, UdfArgs, UdfResult
+from .value import SqlValue
