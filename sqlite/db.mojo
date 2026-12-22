@@ -1,211 +1,134 @@
-"""Safe Mojo API for SQLite -- Layer 2.
+"""Safe, high-performance Mojo API for SQLite -- Layer 2.
 
-Provides four structs that wrap the raw FFI handles from ``ffi.mojo``:
+Provides ergonomic, memory-safe wrappers over ``sqlite.ffi``:
 
-- ``Database``    -- owns a SQLite connection; closes it on destruction.
-- ``Statement``   -- owns a prepared statement; finalizes it on destruction.
-- ``Row``         -- a snapshot of a single result row (value types, not a borrow).
-- ``Transaction`` -- context-manager / RAII transaction guard; commits on clean
-                     exit, rolls back automatically on exception.
-
-**Basic usage**::
-
-    var db = Database(":memory:")
-    db.execute("CREATE TABLE t (id INTEGER, name TEXT)")
-    var stmt = db.prepare("INSERT INTO t VALUES (?, ?)")
-    stmt.bind_int(1, 1)
-    stmt.bind_text(2, "Alice")
-    _ = stmt.step()
-
-    var q = db.prepare("SELECT id, name FROM t")
-    while True:
-        var row = q.step()
-        if not row:
-            break
-        print(row.value().int_val(0), row.value().text_val(1))
-
-**Transaction usage -- context manager (recommended)**::
-
-    with db.transaction():
-        db.execute("INSERT INTO orders VALUES (1, 'Alice')")
-        db.execute("INSERT INTO line_items VALUES (1, 42, 3)")
-    # -> COMMIT on clean exit; ROLLBACK if any statement raises
-
-**Transaction usage -- manual control**::
-
-    var tx = db.transaction()       # issues BEGIN
-    db.execute("INSERT ...")
-    db.execute("INSERT ...")
-    tx.commit()                     # issues COMMIT; destructor becomes a no-op
+- ``DatabaseConfig`` -- open flags, statement cache capacity, busy timeout, and
+  WAL/PRAGMA presets (``default()``, ``fast_wal()``, ``readonly()``).
+- ``Database`` -- owns a SQLite connection and re-entrant LRU statement cache;
+  supports ``execute``, ``execute_params``, ``prepare``, ``prepare_cached``,
+  convenience ``query_*`` helpers, ``transaction``, ``savepoint``, online
+  ``backup_to``/``start_backup``, and custom scalar SQL functions.
+- ``Statement`` -- owns a compiled prepared statement (standalone or pooled in
+  ``Database``'s LRU cache) with zero-copy bindings, named parameters,
+  zero-copy ``step_row()`` + ``column_*`` accessors, lazy ``rows()`` iterator,
+  and ``fetchall()``.
+- ``Row`` -- compact snapshot of a single result row (single ``List[SqlValue]``
+  plus column names) with positional and by-name accessors.
 """
 
-from .ffi import (
-    Sqlite3FFI,
+from std.memory import ArcPointer, Pointer
+
+from .backup import Backup
+from .cache import StatementCache, _ConnState
+from .error import (
+    ColumnType,
+    SQLITE_OK,
     SQLITE_ROW,
+    SQLITE_DONE,
     SQLITE_INTEGER,
     SQLITE_FLOAT,
     SQLITE_TEXT,
     SQLITE_BLOB,
     SQLITE_NULL,
+    SQLITE_OPEN_READONLY,
+    SQLITE_OPEN_READWRITE,
+    SQLITE_OPEN_CREATE,
+    SQLITE_OPEN_NOMUTEX,
+    sqlite_error,
 )
+from .ffi import Sqlite3FFI
+from .tx import (
+    Savepoint,
+    SavepointControl,
+    Transaction,
+    TransactionMode,
+    TxControl,
+)
+from .udf import ScalarUdfFn, UdfArgs, UdfResult, register_scalar_udf
+from .value import SqlValue
 
 
 # -----------------------------------------------------------------------
-# Transaction
+# DatabaseConfig
 # -----------------------------------------------------------------------
 
 
-struct Transaction(Movable):
-    """RAII transaction guard -- ``with`` block commits on success, rolls back on error.
+struct DatabaseConfig(Copyable, Movable):
+    """Configuration for opening and tuning a ``Database`` connection.
 
-    Obtain a ``Transaction`` via ``Database.transaction()``, which issues
-    ``BEGIN`` immediately.
+    Use the static presets for common workloads:
 
-    **Context-manager usage (recommended)** -- identical to Python's
-    ``with conn:`` pattern::
-
-        with db.transaction():
-            db.execute("INSERT INTO orders VALUES (1, 'Alice')")
-            db.execute("INSERT INTO line_items VALUES (1, 42, 3)")
-        # -> COMMIT issued automatically; both rows written atomically
-
-    If any statement inside raises, ``ROLLBACK`` is issued and the original
-    exception propagates::
-
-        with db.transaction():
-            db.execute("INSERT INTO t VALUES (1)")
-            raise Error("oops")     # -> __exit__(err) -> ROLLBACK, re-raised
-
-    **Manual usage (fine-grained control)** -- use ``var tx`` when you need
-    explicit guard access (conditional rollback, multiple commit points).
-    Note: Mojo's ``with``/``__exit__`` protocol requires a non-consuming
-    ``__enter__``, so ``with ... as tx:`` binds ``tx`` to ``None`` -- use
-    ``var tx`` instead::
-
-        var tx = db.transaction()   # BEGIN
-        db.execute("INSERT ...")
-        if some_condition:
-            tx.rollback()           # abort without raising
-            return
-        tx.commit()                 # explicit COMMIT; destructor becomes no-op
-
-    To abandon without raising, consume the guard immediately::
-
-        var tx = db.transaction()
-        _ = tx^                     # guard destroyed -> immediate ROLLBACK
-
-    Note:
-        Nested transactions are not supported via ``BEGIN``/``COMMIT``.
-        Use ``SAVEPOINT`` directly if you need nesting.
+    - ``DatabaseConfig.default()`` -- standard read-write-create, 64-entry LRU
+      statement cache.
+    - ``DatabaseConfig.fast_wal()`` -- WAL journal, ``synchronous=NORMAL``,
+      in-memory temp store, 64 MiB page cache, 256 MiB mmap, 5 s busy timeout,
+      foreign keys enabled, 128-entry LRU statement cache.
+    - ``DatabaseConfig.readonly()`` -- ``SQLITE_OPEN_READONLY``, 64-entry cache.
     """
 
-    var _ffi: Sqlite3FFI
-    var _handle: Int  # sqlite3 connection handle (non-owning borrow)
-    var _done: Bool  # True after commit() or rollback(); silences __deinit__
+    var flags: Int
+    var busy_timeout_ms: Int
+    var cache_capacity: Int
+    var wal_mode: Bool
+    var foreign_keys: Bool
+    var synchronous: String
+    var temp_store_memory: Bool
+    var cache_size_kib: Int
+    var mmap_size_bytes: Int
 
     def __init__(
-        out self, handle: Int, ffi: Sqlite3FFI
-    ) raises:
-        """Begin a new transaction on ``handle``.
+        out self,
+        *,
+        flags: Int = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        busy_timeout_ms: Int = 0,
+        cache_capacity: Int = 64,
+        wal_mode: Bool = False,
+        foreign_keys: Bool = False,
+        synchronous: String = "",
+        temp_store_memory: Bool = False,
+        cache_size_kib: Int = 0,
+        mmap_size_bytes: Int = 0,
+    ):
+        self.flags = flags
+        self.busy_timeout_ms = busy_timeout_ms
+        self.cache_capacity = cache_capacity
+        self.wal_mode = wal_mode
+        self.foreign_keys = foreign_keys
+        self.synchronous = synchronous
+        self.temp_store_memory = temp_store_memory
+        self.cache_size_kib = cache_size_kib
+        self.mmap_size_bytes = mmap_size_bytes
 
-        Args:
-            handle: Open ``sqlite3*`` connection handle.
-            ffi: Loaded SQLite entry points (``Database`` passes its own).
+    @staticmethod
+    def default() -> DatabaseConfig:
+        """Default read-write-create configuration with 64-statement cache."""
+        return DatabaseConfig()
 
-        Raises:
-            Error: If ``BEGIN`` fails (e.g. a transaction is already active).
-        """
-        self._ffi = ffi.copy()
-        self._handle = handle
-        self._done = False
-        self._ffi.exec(handle, "BEGIN")
+    @staticmethod
+    def fast_wal(busy_timeout_ms: Int = 5000) -> DatabaseConfig:
+        """High-throughput WAL preset for concurrent server & app workloads."""
+        return DatabaseConfig(
+            flags=SQLITE_OPEN_READWRITE
+            | SQLITE_OPEN_CREATE
+            | SQLITE_OPEN_NOMUTEX,
+            busy_timeout_ms=busy_timeout_ms,
+            cache_capacity=128,
+            wal_mode=True,
+            foreign_keys=True,
+            synchronous="NORMAL",
+            temp_store_memory=True,
+            cache_size_kib=64_000,
+            mmap_size_bytes=268_435_456,
+        )
 
-    def __deinit__(deinit self):
-        """Issue ``ROLLBACK`` if the transaction was neither committed nor rolled back.
-
-        Errors from the implicit ``ROLLBACK`` are swallowed so destructors
-        never raise.
-        """
-        if not self._done:
-            try:
-                self._ffi.exec(self._handle, "ROLLBACK")
-            except:
-                pass
-
-    def commit(mut self) raises:
-        """Commit the transaction and make all changes permanent.
-
-        After this call the destructor becomes a no-op.
-
-        Raises:
-            Error: If ``COMMIT`` fails.
-        """
-        if not self._done:
-            self._ffi.exec(self._handle, "COMMIT")
-            self._done = True
-
-    def rollback(mut self) raises:
-        """Explicitly roll back the transaction.
-
-        Useful when you detect a logical error and want to abort early
-        without raising an exception.  After this call the destructor
-        becomes a no-op.
-
-        Raises:
-            Error: If ``ROLLBACK`` fails.
-        """
-        if not self._done:
-            self._ffi.exec(self._handle, "ROLLBACK")
-            self._done = True
-
-    # ------------------------------------------------------------------
-    # Context-manager protocol
-    # ------------------------------------------------------------------
-
-    def __enter__(mut self):
-        """Enter the transaction context manager.
-
-        ``BEGIN`` was already issued in ``__init__``, so nothing extra is
-        needed here.  Mojo's ``with`` statement calls ``__exit__`` on this
-        same object when the block finishes.
-
-        Note:
-            Because ``__exit__`` is defined, Mojo requires a non-consuming
-            ``__enter__``.  Use ``with db.transaction():`` (without ``as``);
-            for explicit guard access, use ``var tx = db.transaction()``.
-        """
-        pass
-
-    def __exit__(mut self) raises:
-        """Commit on clean exit.
-
-        Called automatically when the ``with`` block finishes without raising.
-        Equivalent to calling ``commit()`` explicitly.
-
-        Raises:
-            Error: If ``COMMIT`` fails (e.g., disk full, constraint violation).
-        """
-        self.commit()
-
-    def __exit__(mut self, err: Error) -> Bool:
-        """Roll back on exception and re-raise.
-
-        Called automatically when an exception escapes the ``with`` block.
-        Issues ``ROLLBACK`` to discard all pending changes, swallows any
-        rollback error (so the original exception is not replaced), then
-        returns ``False`` so the original exception continues to propagate.
-
-        Args:
-            err: The exception raised inside the ``with`` block.
-
-        Returns:
-            ``False`` -- always re-raises the caller's exception.
-        """
-        try:
-            self.rollback()
-        except:
-            pass
-        return False
+    @staticmethod
+    def readonly(busy_timeout_ms: Int = 5000) -> DatabaseConfig:
+        """Read-only configuration."""
+        return DatabaseConfig(
+            flags=SQLITE_OPEN_READONLY,
+            busy_timeout_ms=busy_timeout_ms,
+            cache_capacity=64,
+        )
 
 
 # -----------------------------------------------------------------------
@@ -213,110 +136,166 @@ struct Transaction(Movable):
 # -----------------------------------------------------------------------
 
 
-struct Row(Movable):
-    """An immutable snapshot of a single result row.
+struct Row(Copyable, Movable):
+    """A compact, owned snapshot of a single result row.
 
-    All column values are copied out of the statement at construction time,
-    so the ``Row`` outlives the ``Statement`` that produced it.
-
+    Stores all column values in a single ``List[SqlValue]`` (1 allocation per
+    row instead of 5 parallel lists) along with column names for by-name lookup.
     Column indices are 0-based throughout.
     """
 
-    var _ncols: Int
-    var _types: List[Int]
-    var _ints: List[Int]
-    var _floats: List[Float64]
-    var _texts: List[String]
-    var _blobs: List[List[UInt8]]
+    var _values: List[SqlValue]
+    var _col_names: List[String]
 
     def __init__(
         out self,
-        ncols: Int,
-        var types: List[Int],
-        var ints: List[Int],
-        var floats: List[Float64],
-        var texts: List[String],
-        var blobs: List[List[UInt8]],
+        var values: List[SqlValue],
+        var col_names: List[String],
     ):
-        """Construct a ``Row`` from pre-read column snapshots.
+        """Construct a ``Row`` from pre-read ``SqlValue`` entries and names."""
+        self._values = values^
+        self._col_names = col_names^
 
-        Args:
-            ncols:  Number of columns.
-            types:  Per-column SQLite type codes.
-            ints:   Per-column integer values (0 for non-integer columns).
-            floats: Per-column float values (0.0 for non-float columns).
-            texts:  Per-column text values (empty for non-text columns).
-            blobs:  Per-column BLOB values (empty for non-BLOB columns).
-        """
-        self._ncols = ncols
-        self._types = types^
-        self._ints = ints^
-        self._floats = floats^
-        self._texts = texts^
-        self._blobs = blobs^
+    # -- positional accessors ------------------------------------------------
 
+    @always_inline
     def num_cols(self) -> Int:
-        """Return the number of columns in this row.
+        """Return the number of columns in this row."""
+        return len(self._values)
 
-        Returns:
-            Column count.
-        """
-        return self._ncols
+    @always_inline
+    def col_name(self, col: Int) -> String:
+        """Return the SQL column name of 0-based column ``col``."""
+        return self._col_names[col]
 
+    @always_inline
+    def col_type(self, col: Int) -> ColumnType:
+        """Return the ``ColumnType`` of 0-based column ``col``."""
+        return self._values[col].column_type()
+
+    @always_inline
+    def value(self, col: Int) -> SqlValue:
+        """Return the dynamic ``SqlValue`` of 0-based column ``col``."""
+        return self._values[col].copy()
+
+    @always_inline
     def int_val(self, col: Int) -> Int:
-        """Return the integer value of column ``col``.
+        """Return the integer value of column ``col`` (0 if non-integer)."""
+        return self._values[col].as_int()
 
-        Args:
-            col: 0-based column index.
-
-        Returns:
-            Integer value (0 if the column is not ``SQLITE_INTEGER``).
+    @always_inline
+    def bool_val(self, col: Int) -> Bool:
+        """Return the boolean value of column ``col`` (non-zero integer -> True).
         """
-        return self._ints[col]
+        return self._values[col].as_bool()
 
+    @always_inline
     def float_val(self, col: Int) -> Float64:
-        """Return the floating-point value of column ``col``.
-
-        Args:
-            col: 0-based column index.
-
-        Returns:
-            Float64 value (0.0 if the column is not ``SQLITE_FLOAT``).
+        """Return the ``Float64`` value of column ``col`` (0.0 if non-numeric).
         """
-        return self._floats[col]
+        return self._values[col].as_float()
 
+    @always_inline
     def text_val(self, col: Int) -> String:
-        """Return the text value of column ``col``.
+        """Return the text value of column ``col`` (empty if non-text)."""
+        return self._values[col].as_text()
 
-        Args:
-            col: 0-based column index.
-
-        Returns:
-            String value (empty string if the column is not ``SQLITE_TEXT``).
-        """
-        return self._texts[col]
-
+    @always_inline
     def blob_val(self, col: Int) -> List[UInt8]:
-        """Return the BLOB value of column ``col``.
+        """Return a copy of the BLOB value of column ``col``."""
+        return self._values[col].as_blob()
 
-        Args:
-            col: 0-based column index.
-
-        Returns:
-            A copy of the bytes (empty if the column is not ``SQLITE_BLOB``).
-        """
-        return self._blobs[col].copy()
-
+    @always_inline
     def is_null(self, col: Int) -> Bool:
-        """Check whether column ``col`` contains SQL NULL.
+        """Return ``True`` if column ``col`` contains SQL ``NULL``."""
+        return self._values[col].is_null()
 
-        Args:
-            col: 0-based column index.
+    # -- by-name accessors ---------------------------------------------------
 
-        Returns:
-            ``True`` if the stored type is ``SQLITE_NULL``.
+    def col_index(self, name: StringSpan) -> Int:
+        """Return the 0-based index of column ``name``, or ``-1`` if not found.
         """
-        return self._types[col] == SQLITE_NULL
+        var target = String(name)
+        for i in range(len(self._col_names)):
+            if self._col_names[i] == target:
+                return i
+        return -1
+
+    def _require_col(self, name: StringSpan) raises -> Int:
+        var idx = self.col_index(name)
+        if idx < 0:
+            raise Error("sqlite: column not found in row: " + String(name))
+        return idx
+
+    def get(self, name: StringSpan) raises -> SqlValue:
+        """Look up a column's ``SqlValue`` by name."""
+        return self._values[self._require_col(name)].copy()
+
+    def int_by_name(self, name: StringSpan) raises -> Int:
+        """Look up an ``Int`` column by name."""
+        return self._values[self._require_col(name)].as_int()
+
+    def bool_by_name(self, name: StringSpan) raises -> Bool:
+        """Look up a ``Bool`` column by name."""
+        return self._values[self._require_col(name)].as_bool()
+
+    def float_by_name(self, name: StringSpan) raises -> Float64:
+        """Look up a ``Float64`` column by name."""
+        return self._values[self._require_col(name)].as_float()
+
+    def text_by_name(self, name: StringSpan) raises -> String:
+        """Look up a ``String`` column by name."""
+        return self._values[self._require_col(name)].as_text()
+
+    def blob_by_name(self, name: StringSpan) raises -> List[UInt8]:
+        """Look up a BLOB column by name."""
+        return self._values[self._require_col(name)].as_blob()
+
+    def is_null_by_name(self, name: StringSpan) raises -> Bool:
+        """Return ``True`` if the named column is SQL ``NULL``."""
+        return self._values[self._require_col(name)].is_null()
+
+
+# -----------------------------------------------------------------------
+# RowIter (lazy iterator for `for row in stmt.rows():`)
+# -----------------------------------------------------------------------
+
+
+struct RowIter[origin: MutOrigin](Copyable, Iterator):
+    """Lazy row iterator yielded by ``Statement.rows()``.
+
+    Steps the underlying ``Statement`` one row at a time with no upfront
+    ``List[Row]`` allocation::
+
+        var q = db.prepare_cached("SELECT id, name FROM users ORDER BY id")
+        for row in q.rows():
+            print(row.int_by_name("id"), row.text_by_name("name"))
+    """
+
+    comptime Element = Row
+
+    var _stmt: Pointer[Statement, Self.origin]
+    var _done: Bool
+
+    def __init__(out self, mut stmt: Statement):
+        self._stmt = Pointer(to=stmt).unsafe_origin_cast[Self.origin]()
+        self._done = False
+
+    def __iter__(self) -> Self:
+        return self.copy()
+
+    def __next__(mut self) raises StopIteration -> Row:
+        if self._done:
+            raise StopIteration()
+        try:
+            var maybe = self._stmt[].step()
+            if not maybe:
+                self._done = True
+                raise StopIteration()
+            return maybe.take()
+        except:
+            self._done = True
+            raise StopIteration()
 
 
 # -----------------------------------------------------------------------
@@ -325,233 +304,383 @@ struct Row(Movable):
 
 
 struct Statement(Movable):
-    """A compiled, prepared SQLite statement.
+    """A compiled, prepared SQLite statement (standalone or LRU-cached).
 
-    Finalizes the underlying ``sqlite3_stmt`` on destruction.
-    Parameters use 1-based indexing (as in the SQLite C API).
+    When created via ``db.prepare(sql)``, destruction finalizes the underlying
+    ``sqlite3_stmt``. When created via ``db.prepare_cached(sql)``, destruction
+    resets, clears bindings, and returns the handle to ``Database``'s LRU cache.
+
+    Parameters use 1-based indexing (matching the SQLite C API); columns use
+    0-based indexing.
     """
 
+    var _conn: ArcPointer[_ConnState]
     var _ffi: Sqlite3FFI
     var _db: Int
     var _handle: Int
+    var _sql: String
+    var _pooled: Bool
+    var _cache_slot: Int
 
     def __init__(
-        out self, db: Int, sql: String, ffi: Sqlite3FFI
+        out self,
+        conn: ArcPointer[_ConnState],
+        sql: StringSpan,
+        *,
+        pooled: Bool = False,
     ) raises:
-        """Compile a SQL statement.
-
-        Args:
-            db:  sqlite3 handle of the owning connection.
-            sql: A single SQL statement (no trailing semicolon needed).
-            ffi: Loaded SQLite entry points (``Database`` passes its own).
-
-        Raises:
-            Error: If the SQL fails to compile.
-        """
-        self._ffi = ffi.copy()
-        self._db = db
-        self._handle = self._ffi.prepare_v2(db, sql)
+        """Compile a standalone or LRU-cached prepared statement on ``conn``."""
+        self._conn = conn.copy()
+        self._ffi = conn[].ffi.copy()
+        self._db = conn[].handle
+        self._pooled = pooled
+        if pooled:
+            var pair = conn[].cache.acquire(self._db, sql)
+            self._handle = pair[0]
+            self._cache_slot = pair[1]
+            # Only copy the SQL string on a cache miss (needed to index on release).
+            self._sql = String("") if self._cache_slot >= 0 else String(sql)
+        else:
+            self._handle = self._ffi.prepare_v2(self._db, sql)
+            self._cache_slot = -1
+            self._sql = String(sql)
 
     def __deinit__(deinit self):
-        """Finalize the statement and release its resources."""
-        self._ffi.finalize(self._handle)
-
-    def clear_bindings(self) raises:
-        """Set every bound parameter back to NULL.
-
-        ``reset()`` keeps bindings, so call this when a reused statement
-        must not see the previous values.
-
-        Raises:
-            Error: If the call fails.
+        """Return the statement to the cache if pooled, otherwise finalize it.
         """
-        var rc = self._ffi.clear_bindings(self._handle)
-        if rc != 0:
-            raise Error("sqlite3_clear_bindings failed (rc=" + String(Int(rc)) + ")")
+        if self._handle == 0:
+            return
+        if self._pooled:
+            self._conn[].cache.release(
+                self._sql, self._handle, self._cache_slot
+            )
+        else:
+            self._ffi.finalize(self._handle)
+
+    # -- lifecycle & metadata ------------------------------------------------
 
     def reset(self) raises:
-        """Reset the statement so it can be re-executed.
+        """Reset the statement so it can be re-executed (keeps bindings)."""
+        var rc = Int(self._ffi.reset(self._handle))
+        if rc != SQLITE_OK:
+            raise sqlite_error(
+                rc,
+                "sqlite3_reset failed",
+                self._ffi.errmsg(self._db),
+                self._ffi.extended_errcode(self._db),
+                self._sql,
+            )
 
-        Raises:
-            Error: If the reset call fails.
-        """
-        var rc = self._ffi.reset(self._handle)
-        if rc != 0:
-            raise Error("sqlite3_reset failed (rc=" + String(Int(rc)) + ")")
+    def clear_bindings(self) raises:
+        """Reset every bound parameter back to SQL ``NULL``."""
+        var rc = Int(self._ffi.clear_bindings(self._handle))
+        if rc != SQLITE_OK:
+            raise sqlite_error(
+                rc,
+                "sqlite3_clear_bindings failed",
+                self._ffi.errmsg(self._db),
+                self._ffi.extended_errcode(self._db),
+                self._sql,
+            )
 
-    # -- parameter binding ---------------------------------------------------
+    @always_inline
+    def is_readonly(self) -> Bool:
+        """Return ``True`` if this statement makes no writes to the database."""
+        return self._ffi.stmt_readonly(self._handle)
 
+    @always_inline
+    def param_count(self) -> Int:
+        """Return the number of SQL parameters in this statement."""
+        return self._ffi.bind_parameter_count(self._handle)
+
+    def param_index(self, name: StringSpan) raises -> Int:
+        """Look up the 1-based index of a named parameter (e.g. ``":id"``)."""
+        var idx = self._ffi.bind_parameter_index(self._handle, name)
+        if idx == 0:
+            raise Error(
+                "sqlite: unknown named parameter '"
+                + String(name)
+                + "' in SQL: "
+                + self._sql
+            )
+        return idx
+
+    def param_name(self, idx: Int) -> String:
+        """Return the name of 1-based parameter ``idx`` (empty for ``?``)."""
+        return self._ffi.bind_parameter_name(self._handle, idx)
+
+    # -- positional parameter binding (1-based) ------------------------------
+
+    @always_inline
     def bind_int(self, idx: Int, val: Int) raises:
-        """Bind an integer value to parameter ``idx``.
-
-        Args:
-            idx: 1-based parameter index.
-            val: Integer value.
-
-        Raises:
-            Error: On binding failure.
-        """
+        """Bind an ``Int`` to 1-based parameter ``idx``."""
         self._ffi.bind_int(self._handle, idx, val)
 
+    @always_inline
+    def bind_bool(self, idx: Int, val: Bool) raises:
+        """Bind a ``Bool`` as INTEGER 1/0 to 1-based parameter ``idx``."""
+        self._ffi.bind_int(self._handle, idx, 1 if val else 0)
+
+    @always_inline
     def bind_float(self, idx: Int, val: Float64) raises:
-        """Bind a floating-point value to parameter ``idx``.
-
-        Args:
-            idx: 1-based parameter index.
-            val: Float64 value.
-
-        Raises:
-            Error: On binding failure.
-        """
+        """Bind a ``Float64`` to 1-based parameter ``idx``."""
         self._ffi.bind_double(self._handle, idx, val)
 
-    def bind_text(self, idx: Int, val: String) raises:
-        """Bind a text value to parameter ``idx``.
-
-        Args:
-            idx: 1-based parameter index.
-            val: String value (copied by SQLite).
-
-        Raises:
-            Error: On binding failure.
-        """
+    @always_inline
+    def bind_text(self, idx: Int, val: StringSpan) raises:
+        """Bind UTF-8 text to 1-based parameter ``idx`` (zero Mojo copy)."""
         self._ffi.bind_text(self._handle, idx, val)
 
-    def bind_blob(self, idx: Int, val: List[UInt8]) raises:
-        """Bind a BLOB value to parameter ``idx``.
+    @always_inline
+    def bind_text_static(self, idx: Int, val: StringSpan) raises:
+        """Bind UTF-8 text with ``SQLITE_STATIC`` (caller keeps ``val`` alive past ``step``).
+        """
+        self._ffi.bind_text_static(self._handle, idx, val)
 
-        Args:
-            idx: 1-based parameter index.
-            val: Byte buffer (copied by SQLite).
-
-        Raises:
-            Error: On binding failure.
+    @always_inline
+    def bind_blob[
+        origin: Origin
+    ](self, idx: Int, val: Span[UInt8, origin]) raises:
+        """Bind a BLOB byte span to 1-based parameter ``idx`` (zero Mojo copy).
         """
         self._ffi.bind_blob(self._handle, idx, val)
 
-    def bind_null(self, idx: Int):
-        """Bind SQL NULL to parameter ``idx``.
-
-        Args:
-            idx: 1-based parameter index.
+    @always_inline
+    def bind_blob(self, idx: Int, val: List[UInt8]) raises:
+        """Bind a ``List[UInt8]`` BLOB to 1-based parameter ``idx`` (zero Mojo copy).
         """
+        self._ffi.bind_blob(self._handle, idx, Span(val))
+
+    @always_inline
+    def bind_blob_static[
+        origin: Origin
+    ](self, idx: Int, val: Span[UInt8, origin]) raises:
+        """Bind a BLOB byte span with ``SQLITE_STATIC`` (caller keeps ``val`` alive past ``step``).
+        """
+        self._ffi.bind_blob_static(self._handle, idx, val)
+
+    @always_inline
+    def bind_null(self, idx: Int):
+        """Bind SQL ``NULL`` to 1-based parameter ``idx``."""
         self._ffi.bind_null(self._handle, idx)
+
+    def bind_value(self, idx: Int, val: SqlValue) raises:
+        """Bind a dynamic ``SqlValue`` to 1-based parameter ``idx``."""
+        val.bind_to(self._ffi, self._handle, idx)
+
+    def bind_values[
+        origin: Origin
+    ](self, params: Span[SqlValue, origin]) raises:
+        """Bind a sequence of ``SqlValue`` parameters to indices ``1..len(params)``.
+        """
+        for i in range(len(params)):
+            params[i].bind_to(self._ffi, self._handle, i + 1)
+
+    def bind_values_static[
+        origin: Origin
+    ](self, params: Span[SqlValue, origin]) raises:
+        """Bind a sequence of ``SqlValue`` parameters using ``SQLITE_STATIC``.
+        """
+        for i in range(len(params)):
+            params[i].bind_to_static(self._ffi, self._handle, i + 1)
+
+    # -- named parameter binding (e.g. ":name", "@name", "$name") ------------
+
+    def bind_named(self, name: StringSpan, val: SqlValue) raises:
+        """Bind a dynamic ``SqlValue`` to named parameter ``name``."""
+        var idx = self.param_index(name)
+        val.bind_to(self._ffi, self._handle, idx)
+
+    def bind_named_int(self, name: StringSpan, val: Int) raises:
+        """Bind an ``Int`` to named parameter ``name``."""
+        self.bind_int(self.param_index(name), val)
+
+    def bind_named_bool(self, name: StringSpan, val: Bool) raises:
+        """Bind a ``Bool`` to named parameter ``name``."""
+        self.bind_bool(self.param_index(name), val)
+
+    def bind_named_float(self, name: StringSpan, val: Float64) raises:
+        """Bind a ``Float64`` to named parameter ``name``."""
+        self.bind_float(self.param_index(name), val)
+
+    def bind_named_text(self, name: StringSpan, val: StringSpan) raises:
+        """Bind UTF-8 text to named parameter ``name``."""
+        self.bind_text(self.param_index(name), val)
+
+    def bind_named_blob(self, name: StringSpan, val: List[UInt8]) raises:
+        """Bind a BLOB to named parameter ``name``."""
+        self.bind_blob(self.param_index(name), val)
+
+    def bind_named_null(self, name: StringSpan) raises:
+        """Bind SQL ``NULL`` to named parameter ``name``."""
+        self.bind_null(self.param_index(name))
 
     # -- execution -----------------------------------------------------------
 
+    @always_inline
     def step_row(self) raises -> Bool:
-        """Advance the statement by one step without copying the row.
+        """Advance the statement by one step without allocating a ``Row``.
 
-        Read the current row with ``column_int``, ``column_text`` and the
-        other ``column_*`` accessors until the next ``step_row()``,
-        ``step()`` or ``reset()``.
+        Read the current row with ``column_int``, ``column_text``,
+        ``column_text_span``, ``append_column_text``, etc. until the next
+        ``step_row()``, ``step()``, or ``reset()``.
 
         Returns:
-            ``True`` when a result row is available, ``False`` when the
-            statement has finished (``SQLITE_DONE``).
-
-        Raises:
-            Error: If ``sqlite3_step`` returns an error code.
+            ``True`` when a row is ready, ``False`` on ``SQLITE_DONE``.
         """
-        var rc = self._ffi.step(self._handle)
+        var rc = Int(self._ffi.step(self._handle))
         if rc == SQLITE_ROW:
             return True
-        if Int(rc) == 101:  # SQLITE_DONE
+        if rc == SQLITE_DONE:
             return False
-        raise Error(
-            "sqlite3_step failed (rc="
-            + String(Int(rc))
-            + "): "
-            + self._ffi.errmsg(self._db)
+        raise sqlite_error(
+            rc,
+            "sqlite3_step failed",
+            self._ffi.errmsg(self._db),
+            self._ffi.extended_errcode(self._db),
+            self._sql,
         )
 
+    def exec(self) raises -> Int:
+        """Execute a DML statement to completion and return rows changed."""
+        while self.step_row():
+            pass
+        return self._ffi.changes(self._db)
+
+    # -- zero-copy column accessors (0-based) --------------------------------
+
+    @always_inline
     def column_count(self) -> Int:
-        """Number of columns in the current row."""
+        """Number of columns in the current result row."""
         return self._ffi.column_count(self._handle)
 
+    @always_inline
     def column_type(self, col: Int) -> Int:
-        """SQLite type code of column ``col`` (0-based) in the current row."""
+        """Raw SQLite type code of 0-based column ``col``."""
         return self._ffi.column_type(self._handle, col)
 
+    @always_inline
+    def column_type_enum(self, col: Int) -> ColumnType:
+        """``ColumnType`` enum of 0-based column ``col``."""
+        return ColumnType.from_code(self._ffi.column_type(self._handle, col))
+
+    def column_name(self, col: Int) -> String:
+        """SQL name of 0-based column ``col``."""
+        return self._ffi.column_name(self._handle, col)
+
+    def column_index(self, name: StringSpan) -> Int:
+        """Return the 0-based index of column ``name``, or ``-1`` if absent."""
+        var target = String(name)
+        var ncols = self.column_count()
+        for i in range(ncols):
+            if self._ffi.column_name(self._handle, i) == target:
+                return i
+        return -1
+
+    @always_inline
     def column_is_null(self, col: Int) -> Bool:
-        """Whether column ``col`` of the current row is NULL."""
+        """Whether 0-based column ``col`` is SQL ``NULL``."""
         return self._ffi.column_type(self._handle, col) == SQLITE_NULL
 
+    @always_inline
     def column_int(self, col: Int) -> Int:
-        """Integer value of column ``col`` of the current row."""
+        """Read 0-based column ``col`` as ``Int``."""
         return self._ffi.column_int(self._handle, col)
 
+    @always_inline
+    def column_bool(self, col: Int) -> Bool:
+        """Read 0-based column ``col`` as ``Bool`` (non-zero -> True)."""
+        return self._ffi.column_int(self._handle, col) != 0
+
+    @always_inline
     def column_float(self, col: Int) -> Float64:
-        """Float value of column ``col`` of the current row."""
+        """Read 0-based column ``col`` as ``Float64``."""
         return self._ffi.column_double(self._handle, col)
 
+    @always_inline
     def column_text(self, col: Int) -> String:
-        """Text value of column ``col`` of the current row."""
+        """Read 0-based column ``col`` as an owned ``String`` (embedded NUL safe).
+        """
         return self._ffi.column_text(self._handle, col)
 
-    def append_column_text(self, col: Int, mut out: List[UInt8]):
-        """Append the raw UTF-8 bytes of text column ``col`` to ``out``.
+    @always_inline
+    def column_text_span(self, col: Int) -> Span[UInt8, MutUntrackedOrigin]:
+        """Borrowed UTF-8 byte span for column ``col`` (valid until next step/reset).
+        """
+        return self._ffi.column_text_span(self._handle, col)
 
-        Zero-intermediate-copy alternative to ``column_text`` for callers that
-        build a byte buffer (for example a JSON response): one bulk copy
-        straight from SQLite's row buffer. Appends nothing for SQL NULL.
+    def append_column_text(self, col: Int, mut out: List[UInt8]):
+        """Append raw UTF-8 bytes of text column ``col`` straight into ``out``.
         """
         var addr = self._ffi.column_text_addr(self._handle, col)
         var n = self._ffi.column_text_len(self._handle, col)
-        if addr == 0 or n == 0:
+        if addr == 0 or n <= 0:
             return
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
         out.extend(Span[UInt8, MutUntrackedOrigin](unsafe_ptr=p, length=n))
 
+    @always_inline
     def column_blob(self, col: Int) -> List[UInt8]:
-        """BLOB value of column ``col`` of the current row."""
+        """Read 0-based column ``col`` as an owned BLOB byte list."""
         return self._ffi.column_blob(self._handle, col)
 
-    def step(self) raises -> Optional[Row]:
-        """Advance the statement by one step.
-
-        Reads all column values into a ``Row`` snapshot when a row is
-        available, so the caller does not need to keep the statement alive.
-
-        Returns:
-            ``Some(Row)`` when a result row is available,
-            ``None`` when the statement has finished (``SQLITE_DONE``).
-
-        Raises:
-            Error: If ``sqlite3_step`` returns an error code.
+    @always_inline
+    def column_blob_span(self, col: Int) -> Span[UInt8, MutUntrackedOrigin]:
+        """Borrowed BLOB byte span for column ``col`` (valid until next step/reset).
         """
+        return self._ffi.column_blob_span(self._handle, col)
+
+    def column_value(self, col: Int) -> SqlValue:
+        """Read 0-based column ``col`` into a dynamic ``SqlValue``."""
+        var t = self._ffi.column_type(self._handle, col)
+        if t == SQLITE_INTEGER:
+            return SqlValue.Integer(self._ffi.column_int(self._handle, col))
+        if t == SQLITE_FLOAT:
+            return SqlValue.Real(self._ffi.column_double(self._handle, col))
+        if t == SQLITE_TEXT:
+            return SqlValue.Text(self._ffi.column_text(self._handle, col))
+        if t == SQLITE_BLOB:
+            return SqlValue.Blob(self._ffi.column_blob(self._handle, col))
+        return SqlValue.Null()
+
+    # -- Row snapshots & iteration -------------------------------------------
+
+    def _snapshot_row(self, col_names: List[String]) -> Row:
+        var ncols = len(col_names)
+        var values = List[SqlValue](capacity=ncols)
+        for col in range(ncols):
+            values.append(self.column_value(col))
+        return Row(values^, col_names.copy())
+
+    def _read_col_names(self) -> List[String]:
+        var ncols = self._ffi.column_count(self._handle)
+        var names = List[String](capacity=ncols)
+        for col in range(ncols):
+            names.append(self._ffi.column_name(self._handle, col))
+        return names^
+
+    def step(self) raises -> Optional[Row]:
+        """Advance by one step and return an owned ``Row`` snapshot if ready."""
         if self.step_row():
-            var ncols = self._ffi.column_count(self._handle)
-            var types = List[Int]()
-            var ints = List[Int]()
-            var floats = List[Float64]()
-            var texts = List[String]()
-            var blobs = List[List[UInt8]]()
-            for col in range(ncols):
-                var t = self._ffi.column_type(self._handle, col)
-                types.append(t)
-                if t == SQLITE_INTEGER:
-                    ints.append(self._ffi.column_int(self._handle, col))
-                    floats.append(Float64(0))
-                    texts.append(String(""))
-                elif t == SQLITE_FLOAT:
-                    ints.append(0)
-                    floats.append(self._ffi.column_double(self._handle, col))
-                    texts.append(String(""))
-                elif t == SQLITE_TEXT:
-                    ints.append(0)
-                    floats.append(Float64(0))
-                    texts.append(self._ffi.column_text(self._handle, col))
-                else:  # NULL or BLOB
-                    ints.append(0)
-                    floats.append(Float64(0))
-                    texts.append(String(""))
-                if t == SQLITE_BLOB:
-                    blobs.append(self._ffi.column_blob(self._handle, col))
-                else:
-                    blobs.append(List[UInt8]())
-            return Row(ncols, types^, ints^, floats^, texts^, blobs^)
+            var names = self._read_col_names()
+            return self._snapshot_row(names)
         return None
+
+    def fetchall(self) raises -> List[Row]:
+        """Step through all remaining rows and return them as ``List[Row]``."""
+        var out = List[Row]()
+        var names = List[String]()
+        var have_names = False
+        while self.step_row():
+            if not have_names:
+                names = self._read_col_names()
+                have_names = True
+            out.append(self._snapshot_row(names))
+        return out^
+
+    def rows(mut self) -> RowIter[origin_of(self)]:
+        """Return a lazy ``RowIter`` for ``for row in stmt.rows():`` loops."""
+        return RowIter[origin_of(self)](self)
 
 
 # -----------------------------------------------------------------------
@@ -560,114 +689,337 @@ struct Statement(Movable):
 
 
 struct Database(Movable):
-    """A SQLite database connection.
+    """A SQLite database connection with an integrated LRU statement cache.
 
-    Opens (or creates) the database file on construction and closes the
-    connection on destruction.  Use ``:memory:`` for a transient in-memory
-    database.
-
-    Example::
-
-        var db = Database(":memory:")
-        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    Opens (or creates) the database on construction and cleanly finalizes
+    cached statements and closes the connection on destruction.
     """
 
-    var _ffi: Sqlite3FFI
-    var _handle: Int
+    var _conn: ArcPointer[_ConnState]
 
     def __init__(out self, path: String) raises:
-        """Open or create a SQLite database.
-
-        Args:
-            path: File-system path to the database, or ``:memory:``.
-
-        Raises:
-            Error: If ``sqlite3_open`` fails.
-        """
-        self._ffi = Sqlite3FFI()
-        self._handle = self._ffi.open(path)
-
-    def __deinit__(deinit self):
-        """Close the database connection."""
-        _ = self._ffi.close(self._handle)
+        """Open or create a SQLite database with default settings."""
+        var ffi = Sqlite3FFI.shared()
+        var handle = ffi.open(path)
+        self._conn = ArcPointer(_ConnState(handle, ffi, cache_capacity=64))
 
     def __init__(
         out self, path: String, *, flags: Int, busy_timeout_ms: Int = 0
     ) raises:
-        """Open a database with explicit ``SQLITE_OPEN_*`` flags.
+        """Open a database with explicit ``SQLITE_OPEN_*`` flags."""
+        var ffi = Sqlite3FFI.shared()
+        var handle = ffi.open(path, flags, busy_timeout_ms)
+        self._conn = ArcPointer(_ConnState(handle, ffi, cache_capacity=64))
 
-        Use ``SQLITE_OPEN_READONLY`` for read-only handles, and
-        ``SQLITE_OPEN_NOMUTEX`` only when each connection is used by a
-        single thread.
+    def __init__(out self, path: String, *, config: DatabaseConfig) raises:
+        """Open and tune a database according to ``config``."""
+        var ffi = Sqlite3FFI.shared()
+        var handle = ffi.open(path, config.flags, config.busy_timeout_ms)
+        self._conn = ArcPointer(
+            _ConnState(handle, ffi, cache_capacity=config.cache_capacity)
+        )
+        var is_readonly = (config.flags & SQLITE_OPEN_READONLY) != 0
+        if not is_readonly:
+            if config.wal_mode and path != ":memory:":
+                ffi.exec(handle, "PRAGMA journal_mode=WAL")
+            if config.synchronous.byte_length() > 0:
+                ffi.exec(handle, "PRAGMA synchronous=" + config.synchronous)
+            if config.foreign_keys:
+                ffi.exec(handle, "PRAGMA foreign_keys=ON")
+            if config.temp_store_memory:
+                ffi.exec(handle, "PRAGMA temp_store=MEMORY")
+            if config.cache_size_kib > 0:
+                ffi.exec(
+                    handle,
+                    "PRAGMA cache_size=-" + String(config.cache_size_kib),
+                )
+            if config.mmap_size_bytes > 0 and path != ":memory:":
+                ffi.exec(
+                    handle,
+                    "PRAGMA mmap_size=" + String(config.mmap_size_bytes),
+                )
 
-        Args:
-            path: File-system path to the database, or ``:memory:``.
-            flags: ``SQLITE_OPEN_*`` flags, for example
-                ``SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX``.
-            busy_timeout_ms: How long a locked database is retried before
-                ``SQLITE_BUSY`` is returned; 0 fails immediately.
+    @staticmethod
+    def in_memory(cache_capacity: Int = 64) raises -> Database:
+        """Open a fresh transient ``:memory:`` database."""
+        return Database(
+            ":memory:",
+            config=DatabaseConfig(cache_capacity=cache_capacity),
+        )
 
-        Raises:
-            Error: If ``sqlite3_open_v2`` fails.
+    @staticmethod
+    def open_readonly(
+        path: String, busy_timeout_ms: Int = 5000
+    ) raises -> Database:
+        """Open an existing database file in read-only mode."""
+        return Database(path, config=DatabaseConfig.readonly(busy_timeout_ms))
+
+    # -- SQL execution & statement preparation -------------------------------
+
+    def execute(self, sql: StringSpan) raises:
+        """Execute one or more semicolon-separated SQL statements with no rows.
         """
-        self._ffi = Sqlite3FFI()
-        self._handle = self._ffi.open(path, flags, busy_timeout_ms)
+        self._conn[].ffi.exec(self._conn[].handle, sql)
 
-    def execute(self, sql: String) raises:
-        """Execute one or more SQL statements with no result rows.
+    def execute_params[
+        origin: Origin
+    ](self, sql: StringSpan, params: Span[SqlValue, origin]) raises -> Int:
+        """Execute a parameterized DML statement using the statement cache.
 
-        Suitable for DDL (``CREATE TABLE``, ``DROP TABLE``) and DML without
-        a return value (``INSERT ... VALUES ...``, ``DELETE ...``).
-
-        Args:
-            sql: Semicolon-separated SQL text.
-
-        Raises:
-            Error: If ``sqlite3_exec`` fails.
+        Returns the number of rows modified (``sqlite3_changes``).
         """
-        self._ffi.exec(self._handle, sql)
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(params)
+        return stmt.exec()
 
-    def prepare(self, sql: String) raises -> Statement:
-        """Compile a SQL statement for repeated execution.
+    def execute_params(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> Int:
+        """Execute a parameterized DML statement using the statement cache."""
+        return self.execute_params(sql, Span(params))
 
-        Args:
-            sql: A single SQL statement.
+    def prepare(self, sql: StringSpan) raises -> Statement:
+        """Compile a standalone prepared ``Statement`` (not pooled)."""
+        return Statement(self._conn, sql, pooled=False)
 
-        Returns:
-            A ready-to-bind ``Statement``.
+    def prepare_cached(self, sql: StringSpan) raises -> Statement:
+        """Acquire a pooled prepared ``Statement`` from the LRU cache.
 
-        Raises:
-            Error: If the SQL fails to compile.
+        When the returned ``Statement`` is destroyed, it is automatically reset,
+        cleared of bindings, and returned to the cache for O(1) reuse.
         """
-        return Statement(self._handle, sql, self._ffi)
+        return Statement(self._conn, sql, pooled=True)
 
-    def transaction(self) raises -> Transaction:
-        """Begin a new transaction and return an RAII guard.
+    # -- convenience queries -------------------------------------------------
 
-        The guard issues ``BEGIN`` immediately.  Call ``commit()`` on the
-        returned ``Transaction`` to persist changes.  If the guard is
-        destroyed before ``commit()`` (exception, early return, or explicit
-        ``rollback()``), a ``ROLLBACK`` is issued automatically.
+    def query_all(self, sql: StringSpan) raises -> List[Row]:
+        """Execute a SELECT via the statement cache and return all rows."""
+        var stmt = self.prepare_cached(sql)
+        return stmt.fetchall()
 
-        Returns:
-            A new ``Transaction`` with ``BEGIN`` already executed.
-
-        Raises:
-            Error: If ``BEGIN`` fails (e.g. a transaction is already open).
-
-        Example::
-
-            var tx = db.transaction()
-            db.execute("INSERT INTO orders VALUES (1, 'Alice')")
-            db.execute("INSERT INTO line_items VALUES (1, 42, 3)")
-            tx.commit()   # both rows committed atomically
+    def query_all(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> List[Row]:
+        """Execute a parameterized SELECT via the statement cache and return all rows.
         """
-        return Transaction(self._handle, self._ffi)
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(Span(params))
+        return stmt.fetchall()
+
+    def query_one(self, sql: StringSpan) raises -> Optional[Row]:
+        """Execute a SELECT via the statement cache and return the first row, if any.
+        """
+        var stmt = self.prepare_cached(sql)
+        return stmt.step()
+
+    def query_one(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> Optional[Row]:
+        """Execute a parameterized SELECT and return the first row, if any."""
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(Span(params))
+        return stmt.step()
+
+    def query_scalar_int(self, sql: StringSpan) raises -> Optional[Int]:
+        """Return column 0 of the first row as ``Int`` (``None`` if no row or NULL).
+        """
+        var stmt = self.prepare_cached(sql)
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_int(0)
+
+    def query_scalar_int(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> Optional[Int]:
+        """Parameterized ``query_scalar_int``."""
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(Span(params))
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_int(0)
+
+    def query_scalar_float(self, sql: StringSpan) raises -> Optional[Float64]:
+        """Return column 0 of the first row as ``Float64`` (``None`` if no row or NULL).
+        """
+        var stmt = self.prepare_cached(sql)
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_float(0)
+
+    def query_scalar_float(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> Optional[Float64]:
+        """Parameterized ``query_scalar_float``."""
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(Span(params))
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_float(0)
+
+    def query_scalar_text(self, sql: StringSpan) raises -> Optional[String]:
+        """Return column 0 of the first row as ``String`` (``None`` if no row or NULL).
+        """
+        var stmt = self.prepare_cached(sql)
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_text(0)
+
+    def query_scalar_text(
+        self, sql: StringSpan, params: List[SqlValue]
+    ) raises -> Optional[String]:
+        """Parameterized ``query_scalar_text``."""
+        var stmt = self.prepare_cached(sql)
+        stmt.bind_values_static(Span(params))
+        if not stmt.step_row() or stmt.column_is_null(0):
+            return None
+        return stmt.column_text(0)
+
+    # -- transactions & savepoints -------------------------------------------
+
+    def transaction(
+        self, mode: TransactionMode = TransactionMode.Deferred
+    ) raises -> Transaction:
+        """Begin a transaction and return an RAII / context-manager guard.
+
+        Supports both ``with db.transaction():`` and ``with db.transaction() as tx:``.
+        """
+        return Transaction(self._conn, mode)
+
+    def savepoint(self, name: StringSpan) raises -> Savepoint:
+        """Begin a nested ``SAVEPOINT`` and return a context-manager guard."""
+        return Savepoint(self._conn, name)
+
+    @always_inline
+    def in_transaction(self) -> Bool:
+        """Return ``True`` if a transaction is currently active on this connection.
+        """
+        return not self._conn[].ffi.get_autocommit(self._conn[].handle)
+
+    # -- connection inspection & PRAGMAs -------------------------------------
+
+    @always_inline
+    def last_insert_rowid(self) -> Int:
+        """Rowid of the most recent successful ``INSERT`` on this connection."""
+        return self._conn[].ffi.last_insert_rowid(self._conn[].handle)
+
+    @always_inline
+    def changes(self) -> Int:
+        """Number of rows modified by the most recent DML statement."""
+        return self._conn[].ffi.changes(self._conn[].handle)
+
+    @always_inline
+    def total_changes(self) -> Int:
+        """Total rows modified since this connection was opened."""
+        return self._conn[].ffi.total_changes(self._conn[].handle)
 
     def last_error(self) -> String:
-        """Return the most recent error message for this connection.
+        """Return the most recent error message for this connection."""
+        return self._conn[].ffi.errmsg(self._conn[].handle)
 
-        Returns:
-            Human-readable error string from ``sqlite3_errmsg``.
+    @always_inline
+    def last_error_code(self) -> Int:
+        """Return the most recent extended error code for this connection."""
+        return self._conn[].ffi.extended_errcode(self._conn[].handle)
+
+    def sqlite_version(self) -> String:
+        """Return the runtime SQLite C library version string (e.g. ``3.55.0``).
         """
-        return self._ffi.errmsg(self._handle)
+        return self._conn[].ffi.libversion()
+
+    def enable_wal(self) raises -> String:
+        """Switch the database to WAL journal mode and return the active mode.
+        """
+        var res = self.query_scalar_text("PRAGMA journal_mode=WAL")
+        return res.value() if res else String("")
+
+    def enable_foreign_keys(self, enabled: Bool = True) raises:
+        """Enable or disable SQLite ``FOREIGN KEY`` constraint enforcement."""
+        self.execute(
+            "PRAGMA foreign_keys=ON" if enabled else "PRAGMA foreign_keys=OFF"
+        )
+
+    def set_busy_timeout(self, ms: Int) raises:
+        """Update the lock-retry timeout in milliseconds."""
+        var rc = Int(self._conn[].ffi.busy_timeout(self._conn[].handle, ms))
+        if rc != SQLITE_OK:
+            raise sqlite_error(
+                rc,
+                "sqlite3_busy_timeout failed",
+                self._conn[].ffi.errmsg(self._conn[].handle),
+                self._conn[].ffi.extended_errcode(self._conn[].handle),
+            )
+
+    def pragma(self, statement: StringSpan) raises -> Optional[Row]:
+        """Execute a ``PRAGMA`` statement and return its first result row, if any.
+        """
+        var sql = String("PRAGMA ") + String(statement)
+        var stmt = self.prepare(sql)
+        return stmt.step()
+
+    @always_inline
+    def interrupt(self):
+        """Interrupt any currently running SQLite operation on this connection.
+        """
+        self._conn[].ffi.interrupt(self._conn[].handle)
+
+    # -- statement cache introspection ---------------------------------------
+
+    @always_inline
+    def cache_hits(self) -> Int:
+        """Total hits served from this connection's LRU statement cache."""
+        return self._conn[].cache.hits()
+
+    @always_inline
+    def cache_misses(self) -> Int:
+        """Total misses (fresh prepares) in this connection's statement cache.
+        """
+        return self._conn[].cache.misses()
+
+    @always_inline
+    def cache_size(self) -> Int:
+        """Number of idle compiled statements currently cached."""
+        return self._conn[].cache.size()
+
+    def clear_statement_cache(self):
+        """Finalize and evict all idle statements in the cache."""
+        self._conn[].cache.clear()
+
+    # -- online backup & custom SQL functions --------------------------------
+
+    def start_backup(
+        self,
+        dest: Database,
+        dest_name: StringSpan = "main",
+        src_name: StringSpan = "main",
+    ) raises -> Backup:
+        """Start an incremental online backup from ``self`` into ``dest``."""
+        return Backup(dest._conn, self._conn, dest_name, src_name)
+
+    def backup_to(self, dest: Database, pages_per_step: Int = -1) raises:
+        """Copy this entire database online into ``dest``.
+
+        Pass ``pages_per_step > 0`` to copy in incremental chunks; ``-1`` copies
+        all pages in a single step.
+        """
+        var backup = self.start_backup(dest)
+        while not backup.step(pages_per_step):
+            pass
+        backup.finish()
+
+    def register_scalar_fn[
+        func: ScalarUdfFn
+    ](
+        self,
+        name: StringSpan,
+        n_args: Int = -1,
+        deterministic: Bool = True,
+    ) raises:
+        """Register a custom Mojo scalar SQL function callable from SQL queries.
+        """
+        register_scalar_udf[func](
+            self._conn[].handle,
+            self._conn[].ffi,
+            name,
+            n_args,
+            deterministic,
+        )
