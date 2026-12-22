@@ -305,6 +305,26 @@ def build_insert_sql[T: AnyType](table: String) -> String:
     )
 
 
+def build_batch_insert_sql[
+    T: AnyType
+](table: String, batch_size: Int) -> String:
+    """Generate a multi-row ``INSERT INTO "table" (...) VALUES (...), (...), ...``.
+    """
+    var row_ph = "(" + placeholder_list_sql[T]() + ")"
+    var sql = (
+        "INSERT INTO "
+        + quote_ident(table)
+        + " ("
+        + column_list_sql[T]()
+        + ") VALUES "
+    )
+    for i in range(batch_size):
+        if i > 0:
+            sql += ","
+        sql += row_ph
+    return sql^
+
+
 def build_upsert_sql[T: AnyType](table: String, conflict_col: String) -> String:
     """Generate ``INSERT INTO ... ON CONFLICT("col") DO UPDATE SET ...``."""
     comptime count = reflect[T].field_count()

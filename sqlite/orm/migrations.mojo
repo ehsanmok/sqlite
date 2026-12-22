@@ -87,7 +87,7 @@ struct Migrator(Movable):
             + "\"applied_at\" TEXT NOT NULL DEFAULT (datetime('now'))"
             + ")"
         )
-        self._conn[].ffi.exec(self._conn[].handle, sql)
+        self._conn[].ffi[].exec(self._conn[].handle, sql)
 
     def _sorted_indices(self) -> List[Int]:
         """Return indices into ``_migrations`` sorted by ascending ``version``.
@@ -162,7 +162,7 @@ struct Migrator(Movable):
             if mig.version in applied_set:
                 continue
             with Transaction(self._conn):
-                self._conn[].ffi.exec(self._conn[].handle, mig.up_sql)
+                self._conn[].ffi[].exec(self._conn[].handle, mig.up_sql)
                 var stmt = Statement(self._conn, insert_meta, pooled=True)
                 stmt.bind_int(1, mig.version)
                 stmt.bind_text_static(2, mig.name)
@@ -205,7 +205,7 @@ struct Migrator(Movable):
             + ' WHERE "version" = ?'
         )
         with Transaction(self._conn):
-            self._conn[].ffi.exec(self._conn[].handle, mig.down_sql)
+            self._conn[].ffi[].exec(self._conn[].handle, mig.down_sql)
             var stmt = Statement(self._conn, delete_meta, pooled=True)
             stmt.bind_int(1, last_v)
             _ = stmt.step_row()

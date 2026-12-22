@@ -43,18 +43,22 @@ struct Backup(Movable):
         """Initialize an online backup from ``src_conn`` into ``dest_conn``."""
         self._dest_conn = dest_conn.copy()
         self._src_conn = src_conn.copy()
-        self._handle = self._dest_conn[].ffi.backup_init(
-            self._dest_conn[].handle,
-            dest_name,
-            self._src_conn[].handle,
-            src_name,
+        self._handle = (
+            self._dest_conn[]
+            .ffi[]
+            .backup_init(
+                self._dest_conn[].handle,
+                dest_name,
+                self._src_conn[].handle,
+                src_name,
+            )
         )
         self._finished = False
 
     def __deinit__(deinit self):
         """Release the ``sqlite3_backup`` handle if not already finished."""
         if not self._finished and self._handle != 0:
-            _ = self._dest_conn[].ffi.backup_finish(self._handle)
+            _ = self._dest_conn[].ffi[].backup_finish(self._handle)
 
     def step(mut self, pages: Int = -1) raises -> Bool:
         """Copy up to ``pages`` pages (``-1`` copies all remaining pages).
@@ -69,7 +73,7 @@ struct Backup(Movable):
         """
         if self._finished:
             return True
-        var rc = Int(self._dest_conn[].ffi.backup_step(self._handle, pages))
+        var rc = Int(self._dest_conn[].ffi[].backup_step(self._handle, pages))
         if rc == SQLITE_DONE:
             return True
         if rc == SQLITE_OK or rc == SQLITE_BUSY or rc == SQLITE_LOCKED:
@@ -77,21 +81,21 @@ struct Backup(Movable):
         raise sqlite_error(
             rc,
             "sqlite3_backup_step failed",
-            self._dest_conn[].ffi.errmsg(self._dest_conn[].handle),
-            self._dest_conn[].ffi.extended_errcode(self._dest_conn[].handle),
+            self._dest_conn[].ffi[].errmsg(self._dest_conn[].handle),
+            self._dest_conn[].ffi[].extended_errcode(self._dest_conn[].handle),
         )
 
     def remaining(self) -> Int:
         """Return the number of pages still remaining to copy."""
         if self._finished or self._handle == 0:
             return 0
-        return self._dest_conn[].ffi.backup_remaining(self._handle)
+        return self._dest_conn[].ffi[].backup_remaining(self._handle)
 
     def page_count(self) -> Int:
         """Return the total page count of the source database."""
         if self._finished or self._handle == 0:
             return 0
-        return self._dest_conn[].ffi.backup_pagecount(self._handle)
+        return self._dest_conn[].ffi[].backup_pagecount(self._handle)
 
     def progress(self) -> Float64:
         """Return completion ratio in ``[0.0, 1.0]``."""
@@ -106,14 +110,14 @@ struct Backup(Movable):
         if self._finished:
             return
         self._finished = True
-        var rc = Int(self._dest_conn[].ffi.backup_finish(self._handle))
+        var rc = Int(self._dest_conn[].ffi[].backup_finish(self._handle))
         self._handle = 0
         if rc != SQLITE_OK:
             raise sqlite_error(
                 rc,
                 "sqlite3_backup_finish failed",
-                self._dest_conn[].ffi.errmsg(self._dest_conn[].handle),
-                self._dest_conn[].ffi.extended_errcode(
-                    self._dest_conn[].handle
-                ),
+                self._dest_conn[].ffi[].errmsg(self._dest_conn[].handle),
+                self._dest_conn[]
+                .ffi[]
+                .extended_errcode(self._dest_conn[].handle),
             )

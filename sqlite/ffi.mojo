@@ -398,7 +398,9 @@ struct Sqlite3FFI(Copyable, Movable):
     def open(
         self,
         filename: String,
-        flags: Int = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        flags: Int = SQLITE_OPEN_READWRITE
+        | SQLITE_OPEN_CREATE
+        | SQLITE_OPEN_NOMUTEX,
         busy_timeout_ms: Int = 0,
     ) raises -> Int:
         """Open a SQLite database with ``sqlite3_open_v2``."""
@@ -1017,12 +1019,12 @@ struct Sqlite3FFI(Copyable, Movable):
         self._fn_res_error(ctx, Int(bytes.unsafe_ptr()), Int32(len(bytes)))
 
     @staticmethod
-    def shared() raises -> Sqlite3FFI:
-        """Return a copy of the process-wide cached ``Sqlite3FFI`` table.
+    def shared_ptr() raises -> Pointer[Sqlite3FFI, ImmUntrackedOrigin]:
+        """Return an 8-byte pointer to the process-wide cached ``Sqlite3FFI``.
 
         Resolves ``libsqlite3`` and all C function pointers once per process
-        via ``_get_global``, avoiding repeated ``dlopen``/``dlsym`` calls when
-        opening multiple databases or invoking custom SQL functions.
+        via ``_get_global`` and avoids copying the 368-byte function table into
+        individual statements, connections, or transactions.
         """
         var p = _get_global[
             "sqlite3_ffi_shared_v030",
@@ -1031,10 +1033,14 @@ struct Sqlite3FFI(Copyable, Movable):
         ]()
         if not p:
             raise Error("sqlite: failed to initialize shared libsqlite3 FFI")
-        var ptr = Pointer[Sqlite3FFI, MutUntrackedOrigin](
+        return Pointer[Sqlite3FFI, ImmUntrackedOrigin](
             unsafe_from_address=Int(p.value())
         )
-        return ptr[].copy()
+
+    @staticmethod
+    def shared() raises -> Sqlite3FFI:
+        """Return a copy of the process-wide cached ``Sqlite3FFI`` table."""
+        return Sqlite3FFI.shared_ptr()[].copy()
 
 
 def _sqlite_ffi_global_init() -> (

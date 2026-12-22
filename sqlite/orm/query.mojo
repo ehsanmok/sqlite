@@ -27,6 +27,38 @@ from .codec import _Base, decode_row
 from .schema import build_select_sql, quote_ident
 
 
+struct ModelIter[T: _Base & Copyable](Iterator, Movable):
+    """Lazy zero-``List`` streaming iterator decoding ``T`` one row at a time.
+
+    Owns a pooled ``Statement`` and automatically returns it to the connection's
+    MRU/LRU statement cache when the loop completes or breaks early.
+    """
+
+    comptime Element = Self.T
+
+    var _stmt: Statement
+    var _done: Bool
+
+    def __init__(out self, var stmt: Statement):
+        self._stmt = stmt^
+        self._done = False
+
+    def __iter__(var self) -> Self:
+        return self^
+
+    def __next__(mut self) raises StopIteration -> Self.T:
+        if self._done:
+            raise StopIteration()
+        try:
+            if not self._stmt.step_row():
+                self._done = True
+                raise StopIteration()
+            return decode_row[Self.T](self._stmt)
+        except:
+            self._done = True
+            raise StopIteration()
+
+
 struct Query[T: _Base & Copyable](Movable):
     """Fluent, parameterized SQL query builder for struct ``T``."""
 
@@ -243,24 +275,45 @@ struct Query[T: _Base & Copyable](Movable):
 
     # -- execution -----------------------------------------------------------
 
-    def all(self) raises -> List[Self.T]:
+    def all(self, capacity_hint: Int = 64) raises -> List[Self.T]:
         """Execute the query and decode all matching rows directly into ``List[T]``.
         """
         var sql = self.to_sql()
-        var stmt = Statement(self._conn, sql, pooled=True)
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
         if len(self._params) > 0:
             stmt.bind_values_static(Span(self._params))
-        var results = List[Self.T]()
+        var cap = capacity_hint if capacity_hint > 0 else 0
+        var results = List[Self.T](capacity=cap)
         while stmt.step_row():
             results.append(decode_row[Self.T](stmt))
         return results^
+
+    def iter(self) raises -> ModelIter[Self.T]:
+        """Stream all matching rows lazily with zero ``List`` allocation.
+
+        Example::
+
+            for user in users.select().where_eq("active", True).iter():
+                total += user.score
+        """
+        var sql = self.to_sql()
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
+        if len(self._params) > 0:
+            stmt.bind_values_static(Span(self._params))
+        return ModelIter[Self.T](stmt^)
 
     def first(var self) raises -> Optional[Self.T]:
         """Execute with ``LIMIT 1`` and return the first matching row, if any.
         """
         self._limit = 1
         var sql = self.to_sql()
-        var stmt = Statement(self._conn, sql, pooled=True)
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
         if len(self._params) > 0:
             stmt.bind_values_static(Span(self._params))
         if stmt.step_row():
@@ -275,7 +328,9 @@ struct Query[T: _Base & Copyable](Movable):
             + quote_ident(self._table)
             + self._where_clause()
         )
-        var stmt = Statement(self._conn, sql, pooled=True)
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
         if len(self._params) > 0:
             stmt.bind_values_static(Span(self._params))
         if stmt.step_row():
@@ -291,7 +346,9 @@ struct Query[T: _Base & Copyable](Movable):
             + self._where_clause()
             + " LIMIT 1"
         )
-        var stmt = Statement(self._conn, sql, pooled=True)
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
         if len(self._params) > 0:
             stmt.bind_values_static(Span(self._params))
         return stmt.step_row()
@@ -302,7 +359,9 @@ struct Query[T: _Base & Copyable](Movable):
         var sql = (
             "DELETE FROM " + quote_ident(self._table) + self._where_clause()
         )
-        var stmt = Statement(self._conn, sql, pooled=True)
+        var stmt = Statement(
+            self._conn, sql, pooled=True, clear_on_release=False
+        )
         if len(self._params) > 0:
             stmt.bind_values_static(Span(self._params))
         return stmt.exec()

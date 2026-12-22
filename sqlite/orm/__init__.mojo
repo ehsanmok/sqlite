@@ -29,7 +29,7 @@ from .codec import (
     sql_type_for,
 )
 from .migrations import Migration, Migrator
-from .query import Query
+from .query import ModelIter, Query
 from .relations import (
     JoinedRow,
     belongs_to,

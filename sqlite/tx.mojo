@@ -81,7 +81,7 @@ struct SavepointControl[origin: MutOrigin](Copyable, Movable):
     def release(self) raises:
         """Release (commit) this savepoint early."""
         if not self._done_ptr[]:
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle, "RELEASE SAVEPOINT " + self._quoted_name
             )
             self._done_ptr[] = True
@@ -89,11 +89,11 @@ struct SavepointControl[origin: MutOrigin](Copyable, Movable):
     def rollback(self) raises:
         """Roll back to this savepoint and release it without raising."""
         if not self._done_ptr[]:
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle,
                 "ROLLBACK TO SAVEPOINT " + self._quoted_name,
             )
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle, "RELEASE SAVEPOINT " + self._quoted_name
             )
             self._done_ptr[] = True
@@ -133,7 +133,7 @@ struct Savepoint(Movable):
         self._conn = conn.copy()
         self._quoted_name = _quote_ident(name)
         self._done = False
-        self._conn[].ffi.exec(
+        self._conn[].ffi[].exec(
             self._conn[].handle, "SAVEPOINT " + self._quoted_name
         )
 
@@ -142,11 +142,11 @@ struct Savepoint(Movable):
         """
         if not self._done:
             try:
-                self._conn[].ffi.exec(
+                self._conn[].ffi[].exec(
                     self._conn[].handle,
                     "ROLLBACK TO SAVEPOINT " + self._quoted_name,
                 )
-                self._conn[].ffi.exec(
+                self._conn[].ffi[].exec(
                     self._conn[].handle,
                     "RELEASE SAVEPOINT " + self._quoted_name,
                 )
@@ -160,7 +160,7 @@ struct Savepoint(Movable):
     def release(mut self) raises:
         """Release (commit) this savepoint."""
         if not self._done:
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle, "RELEASE SAVEPOINT " + self._quoted_name
             )
             self._done = True
@@ -168,11 +168,11 @@ struct Savepoint(Movable):
     def rollback(mut self) raises:
         """Roll back changes since this savepoint and pop it from the stack."""
         if not self._done:
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle,
                 "ROLLBACK TO SAVEPOINT " + self._quoted_name,
             )
-            self._conn[].ffi.exec(
+            self._conn[].ffi[].exec(
                 self._conn[].handle, "RELEASE SAVEPOINT " + self._quoted_name
             )
             self._done = True
@@ -236,14 +236,14 @@ struct TxControl[origin: MutOrigin](Copyable, Movable):
     def commit(self) raises:
         """Commit the transaction immediately (``__exit__`` becomes a no-op)."""
         if not self._done_ptr[]:
-            self._conn[].ffi.exec(self._conn[].handle, "COMMIT")
+            self._conn[].ffi[].exec(self._conn[].handle, "COMMIT")
             self._done_ptr[] = True
 
     def rollback(self) raises:
         """Roll back the transaction without raising (``__exit__`` becomes a no-op).
         """
         if not self._done_ptr[]:
-            self._conn[].ffi.exec(self._conn[].handle, "ROLLBACK")
+            self._conn[].ffi[].exec(self._conn[].handle, "ROLLBACK")
             self._done_ptr[] = True
 
     def savepoint(self, name: StringSpan) raises -> Savepoint:
@@ -281,13 +281,13 @@ struct Transaction(Movable):
         """Issue ``BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE]`` on ``conn``."""
         self._conn = conn.copy()
         self._done = False
-        self._conn[].ffi.exec(self._conn[].handle, mode.begin_sql())
+        self._conn[].ffi[].exec(self._conn[].handle, mode.begin_sql())
 
     def __deinit__(deinit self):
         """Issue ``ROLLBACK`` if neither committed nor rolled back."""
         if not self._done:
             try:
-                self._conn[].ffi.exec(self._conn[].handle, "ROLLBACK")
+                self._conn[].ffi[].exec(self._conn[].handle, "ROLLBACK")
             except:
                 pass
 
@@ -299,13 +299,13 @@ struct Transaction(Movable):
         """Commit the transaction; subsequent commit/rollback calls are no-ops.
         """
         if not self._done:
-            self._conn[].ffi.exec(self._conn[].handle, "COMMIT")
+            self._conn[].ffi[].exec(self._conn[].handle, "COMMIT")
             self._done = True
 
     def rollback(mut self) raises:
         """Explicitly roll back the transaction; subsequent calls are no-ops."""
         if not self._done:
-            self._conn[].ffi.exec(self._conn[].handle, "ROLLBACK")
+            self._conn[].ffi[].exec(self._conn[].handle, "ROLLBACK")
             self._done = True
 
     def savepoint(self, name: StringSpan) raises -> Savepoint:

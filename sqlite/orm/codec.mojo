@@ -346,6 +346,7 @@ def _read_field_into[
 # -----------------------------------------------------------------------
 
 
+@always_inline
 def bind_struct_fields[
     T: AnyType
 ](
@@ -388,6 +389,7 @@ def _deinit_initialized_fields[T: _Base](mut target: T, initialized_up_to: Int):
                 ]().unsafe_deinit_pointee()
 
 
+@always_inline
 def decode_row_at[T: _Base](stmt: Statement, start_col: Int = 0) raises -> T:
     """Decode struct ``T`` directly from ``stmt``'s current row starting at ``start_col``.
 

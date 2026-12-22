@@ -94,6 +94,7 @@ from .orm import (
     JoinedRow,
     Migration,
     Migrator,
+    ModelIter,
     OnDelete,
     Query,
     SqlCodec,

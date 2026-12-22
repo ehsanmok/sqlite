@@ -1,30 +1,35 @@
-"""Re-entrant LRU prepared-statement cache for ``Database``.
+"""Re-entrant MRU/LRU prepared-statement cache and shared connection state.
 
 Caches compiled ``sqlite3_stmt*`` handles (prepared with
 ``SQLITE_PREPARE_PERSISTENT``) keyed by SQL text.
 
 Design properties:
 
-- **Re-entrant**: ``acquire(sql)`` pops the handle out of the idle pool while a
-  ``Statement`` owns it; nested or overlapping queries with the same SQL safely
+- **Re-entrant**: ``acquire(sql)`` marks a slot ``_in_use`` while a
+  ``Statement`` holds it; nested or overlapping queries with the same SQL safely
   compile an independent handle rather than aliasing the same ``sqlite3_stmt*``.
-- **Move-safe & leak-free**: owned through ``ArcPointer[StatementCache]`` so
-  moving ``Database`` never invalidates active ``Statement``s, and closing the
-  database marks the cache closed so late-returning statements finalize cleanly.
-- **O(1) hit lookup**: backed by ``Dict[String, Int]`` into a bounded slot
-  array with LRU eviction when full.
+- **0-alloc MRU fast path**: tracks ``_last_slot`` so repeated queries bypass
+  both ``String`` allocation and ``Dict`` hashing, and release flips
+  ``_in_use[slot] = False`` in O(1).
+- **8-byte FFI pointer**: references the process-wide ``Sqlite3FFI.shared_ptr()``
+  instead of copying 368 bytes of function pointers per connection or statement.
+- **Lazy allocation**: allocates zero heap memory until the first cached
+  statement is acquired.
+- **ASAP-safe lifetime**: ``_ConnState`` is owned via ``ArcPointer[_ConnState]``
+  by ``Database`` and every derived handle so ``sqlite3*`` cannot close early.
 """
 
 from std.collections import Dict
+from std.memory import Pointer
 
 from .error import SQLITE_OK, SQLITE_PREPARE_PERSISTENT
 from .ffi import Sqlite3FFI
 
 
 struct StatementCache(Movable):
-    """Fixed-capacity LRU cache of compiled ``sqlite3_stmt*`` handles."""
+    """Fixed-capacity MRU/LRU cache of compiled ``sqlite3_stmt*`` handles."""
 
-    var _ffi: Sqlite3FFI
+    var _ffi: Pointer[Sqlite3FFI, ImmUntrackedOrigin]
     var _capacity: Int
     var _keys: List[String]
     var _handles: List[Int]
@@ -37,15 +42,19 @@ struct StatementCache(Movable):
     var _misses: Int
     var _closed: Bool
 
-    def __init__(out self, ffi: Sqlite3FFI, capacity: Int = 64):
+    def __init__(
+        out self,
+        ffi: Pointer[Sqlite3FFI, ImmUntrackedOrigin],
+        capacity: Int = 64,
+    ):
         """Create a statement cache holding up to ``capacity`` idle statements.
         """
-        self._ffi = ffi.copy()
+        self._ffi = ffi
         self._capacity = capacity if capacity > 0 else 0
-        self._keys = List[String](capacity=self._capacity)
-        self._handles = List[Int](capacity=self._capacity)
-        self._in_use = List[Bool](capacity=self._capacity)
-        self._last_used = List[Int](capacity=self._capacity)
+        self._keys = List[String]()
+        self._handles = List[Int]()
+        self._in_use = List[Bool]()
+        self._last_used = List[Int]()
         self._index = Dict[String, Int]()
         self._last_slot = -1
         self._tick = 0
@@ -57,7 +66,7 @@ struct StatementCache(Movable):
         """Finalize any remaining idle cached statements."""
         for i in range(len(self._handles)):
             if self._handles[i] != 0 and not self._in_use[i]:
-                self._ffi.finalize(self._handles[i])
+                self._ffi[].finalize(self._handles[i])
 
     def acquire(mut self, db: Int, sql: StringSpan) raises -> Tuple[Int, Int]:
         """Return ``(sqlite3_stmt*, slot)`` from cache or compile a new one."""
@@ -89,9 +98,15 @@ struct StatementCache(Movable):
         var flags = UInt32(
             SQLITE_PREPARE_PERSISTENT
         ) if self._capacity > 0 else UInt32(0)
-        return (self._ffi.prepare_v3(db, sql, flags), -1)
+        return (self._ffi[].prepare_v3(db, sql, flags), -1)
 
-    def release(mut self, sql: String, handle: Int, slot: Int = -1):
+    def release(
+        mut self,
+        sql: String,
+        handle: Int,
+        slot: Int = -1,
+        clear_bindings: Bool = True,
+    ):
         """Return a finished ``sqlite3_stmt*`` to the cache (or finalize it)."""
         if handle == 0:
             return
@@ -103,11 +118,12 @@ struct StatementCache(Movable):
             ):
                 self._handles[slot] = 0
                 self._in_use[slot] = False
-            self._ffi.finalize(handle)
+            self._ffi[].finalize(handle)
             return
-        # Reset statement and clear bound parameters before pooling.
-        var rc_reset = self._ffi.reset(handle)
-        var rc_clear = self._ffi.clear_bindings(handle)
+        var rc_reset = self._ffi[].reset(handle)
+        var rc_clear = self._ffi[].clear_bindings(
+            handle
+        ) if clear_bindings else Int32(SQLITE_OK)
         if Int(rc_reset) != SQLITE_OK or Int(rc_clear) != SQLITE_OK:
             if (
                 slot >= 0
@@ -125,7 +141,7 @@ struct StatementCache(Movable):
                     pass
                 if self._last_slot == slot:
                     self._last_slot = -1
-            self._ffi.finalize(handle)
+            self._ffi[].finalize(handle)
             return
 
         self._tick += 1
@@ -143,7 +159,7 @@ struct StatementCache(Movable):
 
         # Re-entrant extra copy of an already-cached SQL: finalize it.
         if sql in self._index:
-            self._ffi.finalize(handle)
+            self._ffi[].finalize(handle)
             return
 
         # Reuse any empty slot first.
@@ -176,8 +192,7 @@ struct StatementCache(Movable):
                 oldest = self._last_used[i]
                 victim = i
         if victim < 0:
-            # All slots currently checked out: finalize instead of evicting in-use.
-            self._ffi.finalize(handle)
+            self._ffi[].finalize(handle)
             return
         var old_key = self._keys[victim]
         var old_handle = self._handles[victim]
@@ -185,7 +200,7 @@ struct StatementCache(Movable):
             _ = self._index.pop(old_key)
         except:
             pass
-        self._ffi.finalize(old_handle)
+        self._ffi[].finalize(old_handle)
 
         self._keys[victim] = sql
         self._handles[victim] = handle
@@ -199,7 +214,7 @@ struct StatementCache(Movable):
         for i in range(len(self._handles)):
             if self._handles[i] != 0 and not self._in_use[i]:
                 var old_key = self._keys[i]
-                self._ffi.finalize(self._handles[i])
+                self._ffi[].finalize(self._handles[i])
                 self._handles[i] = 0
                 self._keys[i] = String("")
                 self._last_used[i] = 0
@@ -245,20 +260,20 @@ struct _ConnState(Movable):
     """
 
     var handle: Int
-    var ffi: Sqlite3FFI
+    var ffi: Pointer[Sqlite3FFI, ImmUntrackedOrigin]
     var cache: StatementCache
 
     def __init__(
         out self,
         handle: Int,
-        ffi: Sqlite3FFI,
+        ffi: Pointer[Sqlite3FFI, ImmUntrackedOrigin],
         cache_capacity: Int = 64,
     ):
         self.handle = handle
-        self.ffi = ffi.copy()
+        self.ffi = ffi
         self.cache = StatementCache(ffi, capacity=cache_capacity)
 
     def __deinit__(deinit self):
         self.cache.close()
         if self.handle != 0:
-            _ = self.ffi.close(self.handle)
+            _ = self.ffi[].close(self.handle)

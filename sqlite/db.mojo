@@ -58,18 +58,25 @@ struct DatabaseConfig(Copyable, Movable):
 
     Use the static presets for common workloads:
 
-    - ``DatabaseConfig.default()`` -- standard read-write-create, 64-entry LRU
+    - ``DatabaseConfig.default()`` -- read-write-create with ``SQLITE_OPEN_NOMUTEX``
+      (safe multi-thread mode, one connection per thread) and 64-entry MRU/LRU
       statement cache.
     - ``DatabaseConfig.fast_wal()`` -- WAL journal, ``synchronous=NORMAL``,
       in-memory temp store, 64 MiB page cache, 256 MiB mmap, 5 s busy timeout,
-      foreign keys enabled, 128-entry LRU statement cache.
-    - ``DatabaseConfig.readonly()`` -- ``SQLITE_OPEN_READONLY``, 64-entry cache.
+      foreign keys enabled, 128-entry MRU/LRU statement cache.
+    - ``DatabaseConfig.fast_memory()`` -- ``SQLITE_OPEN_NOMUTEX``,
+      ``locking_mode=EXCLUSIVE``, ``journal_mode=OFF``, ``synchronous=OFF``,
+      and in-memory temp store for scratch/analytics ``:memory:`` databases.
+    - ``DatabaseConfig.readonly()`` -- ``SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX``,
+      64-entry cache.
     """
 
     var flags: Int
     var busy_timeout_ms: Int
     var cache_capacity: Int
     var wal_mode: Bool
+    var journal_off: Bool
+    var exclusive_locking: Bool
     var foreign_keys: Bool
     var synchronous: String
     var temp_store_memory: Bool
@@ -79,10 +86,14 @@ struct DatabaseConfig(Copyable, Movable):
     def __init__(
         out self,
         *,
-        flags: Int = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        flags: Int = SQLITE_OPEN_READWRITE
+        | SQLITE_OPEN_CREATE
+        | SQLITE_OPEN_NOMUTEX,
         busy_timeout_ms: Int = 0,
         cache_capacity: Int = 64,
         wal_mode: Bool = False,
+        journal_off: Bool = False,
+        exclusive_locking: Bool = False,
         foreign_keys: Bool = False,
         synchronous: String = "",
         temp_store_memory: Bool = False,
@@ -93,6 +104,8 @@ struct DatabaseConfig(Copyable, Movable):
         self.busy_timeout_ms = busy_timeout_ms
         self.cache_capacity = cache_capacity
         self.wal_mode = wal_mode
+        self.journal_off = journal_off
+        self.exclusive_locking = exclusive_locking
         self.foreign_keys = foreign_keys
         self.synchronous = synchronous
         self.temp_store_memory = temp_store_memory
@@ -122,10 +135,25 @@ struct DatabaseConfig(Copyable, Movable):
         )
 
     @staticmethod
+    def fast_memory() -> DatabaseConfig:
+        """Maximum-throughput preset for ``:memory:`` analytics & scratch DBs.
+        """
+        return DatabaseConfig(
+            flags=SQLITE_OPEN_READWRITE
+            | SQLITE_OPEN_CREATE
+            | SQLITE_OPEN_NOMUTEX,
+            cache_capacity=128,
+            journal_off=True,
+            exclusive_locking=True,
+            synchronous="OFF",
+            temp_store_memory=True,
+        )
+
+    @staticmethod
     def readonly(busy_timeout_ms: Int = 5000) -> DatabaseConfig:
         """Read-only configuration."""
         return DatabaseConfig(
-            flags=SQLITE_OPEN_READONLY,
+            flags=SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
             busy_timeout_ms=busy_timeout_ms,
             cache_capacity=64,
         )
@@ -315,11 +343,12 @@ struct Statement(Movable):
     """
 
     var _conn: ArcPointer[_ConnState]
-    var _ffi: Sqlite3FFI
+    var _ffi: Pointer[Sqlite3FFI, ImmUntrackedOrigin]
     var _db: Int
     var _handle: Int
     var _sql: String
     var _pooled: Bool
+    var _clear_on_release: Bool
     var _cache_slot: Int
 
     def __init__(
@@ -328,12 +357,14 @@ struct Statement(Movable):
         sql: StringSpan,
         *,
         pooled: Bool = False,
+        clear_on_release: Bool = True,
     ) raises:
         """Compile a standalone or LRU-cached prepared statement on ``conn``."""
         self._conn = conn.copy()
-        self._ffi = conn[].ffi.copy()
+        self._ffi = conn[].ffi
         self._db = conn[].handle
         self._pooled = pooled
+        self._clear_on_release = clear_on_release
         if pooled:
             var pair = conn[].cache.acquire(self._db, sql)
             self._handle = pair[0]
@@ -341,7 +372,7 @@ struct Statement(Movable):
             # Only copy the SQL string on a cache miss (needed to index on release).
             self._sql = String("") if self._cache_slot >= 0 else String(sql)
         else:
-            self._handle = self._ffi.prepare_v2(self._db, sql)
+            self._handle = self._ffi[].prepare_v2(self._db, sql)
             self._cache_slot = -1
             self._sql = String(sql)
 
@@ -352,50 +383,53 @@ struct Statement(Movable):
             return
         if self._pooled:
             self._conn[].cache.release(
-                self._sql, self._handle, self._cache_slot
+                self._sql,
+                self._handle,
+                self._cache_slot,
+                self._clear_on_release,
             )
         else:
-            self._ffi.finalize(self._handle)
+            self._ffi[].finalize(self._handle)
 
     # -- lifecycle & metadata ------------------------------------------------
 
     def reset(self) raises:
         """Reset the statement so it can be re-executed (keeps bindings)."""
-        var rc = Int(self._ffi.reset(self._handle))
+        var rc = Int(self._ffi[].reset(self._handle))
         if rc != SQLITE_OK:
             raise sqlite_error(
                 rc,
                 "sqlite3_reset failed",
-                self._ffi.errmsg(self._db),
-                self._ffi.extended_errcode(self._db),
+                self._ffi[].errmsg(self._db),
+                self._ffi[].extended_errcode(self._db),
                 self._sql,
             )
 
     def clear_bindings(self) raises:
         """Reset every bound parameter back to SQL ``NULL``."""
-        var rc = Int(self._ffi.clear_bindings(self._handle))
+        var rc = Int(self._ffi[].clear_bindings(self._handle))
         if rc != SQLITE_OK:
             raise sqlite_error(
                 rc,
                 "sqlite3_clear_bindings failed",
-                self._ffi.errmsg(self._db),
-                self._ffi.extended_errcode(self._db),
+                self._ffi[].errmsg(self._db),
+                self._ffi[].extended_errcode(self._db),
                 self._sql,
             )
 
     @always_inline
     def is_readonly(self) -> Bool:
         """Return ``True`` if this statement makes no writes to the database."""
-        return self._ffi.stmt_readonly(self._handle)
+        return self._ffi[].stmt_readonly(self._handle)
 
     @always_inline
     def param_count(self) -> Int:
         """Return the number of SQL parameters in this statement."""
-        return self._ffi.bind_parameter_count(self._handle)
+        return self._ffi[].bind_parameter_count(self._handle)
 
     def param_index(self, name: StringSpan) raises -> Int:
         """Look up the 1-based index of a named parameter (e.g. ``":id"``)."""
-        var idx = self._ffi.bind_parameter_index(self._handle, name)
+        var idx = self._ffi[].bind_parameter_index(self._handle, name)
         if idx == 0:
             raise Error(
                 "sqlite: unknown named parameter '"
@@ -407,35 +441,35 @@ struct Statement(Movable):
 
     def param_name(self, idx: Int) -> String:
         """Return the name of 1-based parameter ``idx`` (empty for ``?``)."""
-        return self._ffi.bind_parameter_name(self._handle, idx)
+        return self._ffi[].bind_parameter_name(self._handle, idx)
 
     # -- positional parameter binding (1-based) ------------------------------
 
     @always_inline
     def bind_int(self, idx: Int, val: Int) raises:
         """Bind an ``Int`` to 1-based parameter ``idx``."""
-        self._ffi.bind_int(self._handle, idx, val)
+        self._ffi[].bind_int(self._handle, idx, val)
 
     @always_inline
     def bind_bool(self, idx: Int, val: Bool) raises:
         """Bind a ``Bool`` as INTEGER 1/0 to 1-based parameter ``idx``."""
-        self._ffi.bind_int(self._handle, idx, 1 if val else 0)
+        self._ffi[].bind_int(self._handle, idx, 1 if val else 0)
 
     @always_inline
     def bind_float(self, idx: Int, val: Float64) raises:
         """Bind a ``Float64`` to 1-based parameter ``idx``."""
-        self._ffi.bind_double(self._handle, idx, val)
+        self._ffi[].bind_double(self._handle, idx, val)
 
     @always_inline
     def bind_text(self, idx: Int, val: StringSpan) raises:
         """Bind UTF-8 text to 1-based parameter ``idx`` (zero Mojo copy)."""
-        self._ffi.bind_text(self._handle, idx, val)
+        self._ffi[].bind_text(self._handle, idx, val)
 
     @always_inline
     def bind_text_static(self, idx: Int, val: StringSpan) raises:
         """Bind UTF-8 text with ``SQLITE_STATIC`` (caller keeps ``val`` alive past ``step``).
         """
-        self._ffi.bind_text_static(self._handle, idx, val)
+        self._ffi[].bind_text_static(self._handle, idx, val)
 
     @always_inline
     def bind_blob[
@@ -443,13 +477,13 @@ struct Statement(Movable):
     ](self, idx: Int, val: Span[UInt8, origin]) raises:
         """Bind a BLOB byte span to 1-based parameter ``idx`` (zero Mojo copy).
         """
-        self._ffi.bind_blob(self._handle, idx, val)
+        self._ffi[].bind_blob(self._handle, idx, val)
 
     @always_inline
     def bind_blob(self, idx: Int, val: List[UInt8]) raises:
         """Bind a ``List[UInt8]`` BLOB to 1-based parameter ``idx`` (zero Mojo copy).
         """
-        self._ffi.bind_blob(self._handle, idx, Span(val))
+        self._ffi[].bind_blob(self._handle, idx, Span(val))
 
     @always_inline
     def bind_blob_static[
@@ -457,16 +491,16 @@ struct Statement(Movable):
     ](self, idx: Int, val: Span[UInt8, origin]) raises:
         """Bind a BLOB byte span with ``SQLITE_STATIC`` (caller keeps ``val`` alive past ``step``).
         """
-        self._ffi.bind_blob_static(self._handle, idx, val)
+        self._ffi[].bind_blob_static(self._handle, idx, val)
 
     @always_inline
     def bind_null(self, idx: Int):
         """Bind SQL ``NULL`` to 1-based parameter ``idx``."""
-        self._ffi.bind_null(self._handle, idx)
+        self._ffi[].bind_null(self._handle, idx)
 
     def bind_value(self, idx: Int, val: SqlValue) raises:
         """Bind a dynamic ``SqlValue`` to 1-based parameter ``idx``."""
-        val.bind_to(self._ffi, self._handle, idx)
+        val.bind_to(self._ffi[], self._handle, idx)
 
     def bind_values[
         origin: Origin
@@ -474,7 +508,7 @@ struct Statement(Movable):
         """Bind a sequence of ``SqlValue`` parameters to indices ``1..len(params)``.
         """
         for i in range(len(params)):
-            params[i].bind_to(self._ffi, self._handle, i + 1)
+            params[i].bind_to(self._ffi[], self._handle, i + 1)
 
     def bind_values_static[
         origin: Origin
@@ -482,14 +516,14 @@ struct Statement(Movable):
         """Bind a sequence of ``SqlValue`` parameters using ``SQLITE_STATIC``.
         """
         for i in range(len(params)):
-            params[i].bind_to_static(self._ffi, self._handle, i + 1)
+            params[i].bind_to_static(self._ffi[], self._handle, i + 1)
 
     # -- named parameter binding (e.g. ":name", "@name", "$name") ------------
 
     def bind_named(self, name: StringSpan, val: SqlValue) raises:
         """Bind a dynamic ``SqlValue`` to named parameter ``name``."""
         var idx = self.param_index(name)
-        val.bind_to(self._ffi, self._handle, idx)
+        val.bind_to(self._ffi[], self._handle, idx)
 
     def bind_named_int(self, name: StringSpan, val: Int) raises:
         """Bind an ``Int`` to named parameter ``name``."""
@@ -528,7 +562,7 @@ struct Statement(Movable):
         Returns:
             ``True`` when a row is ready, ``False`` on ``SQLITE_DONE``.
         """
-        var rc = Int(self._ffi.step(self._handle))
+        var rc = Int(self._ffi[].step(self._handle))
         if rc == SQLITE_ROW:
             return True
         if rc == SQLITE_DONE:
@@ -536,8 +570,8 @@ struct Statement(Movable):
         raise sqlite_error(
             rc,
             "sqlite3_step failed",
-            self._ffi.errmsg(self._db),
-            self._ffi.extended_errcode(self._db),
+            self._ffi[].errmsg(self._db),
+            self._ffi[].extended_errcode(self._db),
             self._sql,
         )
 
@@ -545,75 +579,75 @@ struct Statement(Movable):
         """Execute a DML statement to completion and return rows changed."""
         while self.step_row():
             pass
-        return self._ffi.changes(self._db)
+        return self._ffi[].changes(self._db)
 
     # -- zero-copy column accessors (0-based) --------------------------------
 
     @always_inline
     def column_count(self) -> Int:
         """Number of columns in the current result row."""
-        return self._ffi.column_count(self._handle)
+        return self._ffi[].column_count(self._handle)
 
     @always_inline
     def column_type(self, col: Int) -> Int:
         """Raw SQLite type code of 0-based column ``col``."""
-        return self._ffi.column_type(self._handle, col)
+        return self._ffi[].column_type(self._handle, col)
 
     @always_inline
     def column_type_enum(self, col: Int) -> ColumnType:
         """``ColumnType`` enum of 0-based column ``col``."""
-        return ColumnType.from_code(self._ffi.column_type(self._handle, col))
+        return ColumnType.from_code(self._ffi[].column_type(self._handle, col))
 
     def column_name(self, col: Int) -> String:
         """SQL name of 0-based column ``col``."""
-        return self._ffi.column_name(self._handle, col)
+        return self._ffi[].column_name(self._handle, col)
 
     def column_index(self, name: StringSpan) -> Int:
         """Return the 0-based index of column ``name``, or ``-1`` if absent."""
         var target = String(name)
         var ncols = self.column_count()
         for i in range(ncols):
-            if self._ffi.column_name(self._handle, i) == target:
+            if self._ffi[].column_name(self._handle, i) == target:
                 return i
         return -1
 
     @always_inline
     def column_is_null(self, col: Int) -> Bool:
         """Whether 0-based column ``col`` is SQL ``NULL``."""
-        return self._ffi.column_type(self._handle, col) == SQLITE_NULL
+        return self._ffi[].column_type(self._handle, col) == SQLITE_NULL
 
     @always_inline
     def column_int(self, col: Int) -> Int:
         """Read 0-based column ``col`` as ``Int``."""
-        return self._ffi.column_int(self._handle, col)
+        return self._ffi[].column_int(self._handle, col)
 
     @always_inline
     def column_bool(self, col: Int) -> Bool:
         """Read 0-based column ``col`` as ``Bool`` (non-zero -> True)."""
-        return self._ffi.column_int(self._handle, col) != 0
+        return self._ffi[].column_int(self._handle, col) != 0
 
     @always_inline
     def column_float(self, col: Int) -> Float64:
         """Read 0-based column ``col`` as ``Float64``."""
-        return self._ffi.column_double(self._handle, col)
+        return self._ffi[].column_double(self._handle, col)
 
     @always_inline
     def column_text(self, col: Int) -> String:
         """Read 0-based column ``col`` as an owned ``String`` (embedded NUL safe).
         """
-        return self._ffi.column_text(self._handle, col)
+        return self._ffi[].column_text(self._handle, col)
 
     @always_inline
     def column_text_span(self, col: Int) -> Span[UInt8, MutUntrackedOrigin]:
         """Borrowed UTF-8 byte span for column ``col`` (valid until next step/reset).
         """
-        return self._ffi.column_text_span(self._handle, col)
+        return self._ffi[].column_text_span(self._handle, col)
 
     def append_column_text(self, col: Int, mut out: List[UInt8]):
         """Append raw UTF-8 bytes of text column ``col`` straight into ``out``.
         """
-        var addr = self._ffi.column_text_addr(self._handle, col)
-        var n = self._ffi.column_text_len(self._handle, col)
+        var addr = self._ffi[].column_text_addr(self._handle, col)
+        var n = self._ffi[].column_text_len(self._handle, col)
         if addr == 0 or n <= 0:
             return
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
@@ -622,25 +656,25 @@ struct Statement(Movable):
     @always_inline
     def column_blob(self, col: Int) -> List[UInt8]:
         """Read 0-based column ``col`` as an owned BLOB byte list."""
-        return self._ffi.column_blob(self._handle, col)
+        return self._ffi[].column_blob(self._handle, col)
 
     @always_inline
     def column_blob_span(self, col: Int) -> Span[UInt8, MutUntrackedOrigin]:
         """Borrowed BLOB byte span for column ``col`` (valid until next step/reset).
         """
-        return self._ffi.column_blob_span(self._handle, col)
+        return self._ffi[].column_blob_span(self._handle, col)
 
     def column_value(self, col: Int) -> SqlValue:
         """Read 0-based column ``col`` into a dynamic ``SqlValue``."""
-        var t = self._ffi.column_type(self._handle, col)
+        var t = self._ffi[].column_type(self._handle, col)
         if t == SQLITE_INTEGER:
-            return SqlValue.Integer(self._ffi.column_int(self._handle, col))
+            return SqlValue.Integer(self._ffi[].column_int(self._handle, col))
         if t == SQLITE_FLOAT:
-            return SqlValue.Real(self._ffi.column_double(self._handle, col))
+            return SqlValue.Real(self._ffi[].column_double(self._handle, col))
         if t == SQLITE_TEXT:
-            return SqlValue.Text(self._ffi.column_text(self._handle, col))
+            return SqlValue.Text(self._ffi[].column_text(self._handle, col))
         if t == SQLITE_BLOB:
-            return SqlValue.Blob(self._ffi.column_blob(self._handle, col))
+            return SqlValue.Blob(self._ffi[].column_blob(self._handle, col))
         return SqlValue.Null()
 
     # -- Row snapshots & iteration -------------------------------------------
@@ -653,10 +687,10 @@ struct Statement(Movable):
         return Row(values^, col_names.copy())
 
     def _read_col_names(self) -> List[String]:
-        var ncols = self._ffi.column_count(self._handle)
+        var ncols = self._ffi[].column_count(self._handle)
         var names = List[String](capacity=ncols)
         for col in range(ncols):
-            names.append(self._ffi.column_name(self._handle, col))
+            names.append(self._ffi[].column_name(self._handle, col))
         return names^
 
     def step(self) raises -> Optional[Row]:
@@ -699,42 +733,46 @@ struct Database(Movable):
 
     def __init__(out self, path: String) raises:
         """Open or create a SQLite database with default settings."""
-        var ffi = Sqlite3FFI.shared()
-        var handle = ffi.open(path)
+        var ffi = Sqlite3FFI.shared_ptr()
+        var handle = ffi[].open(path)
         self._conn = ArcPointer(_ConnState(handle, ffi, cache_capacity=64))
 
     def __init__(
         out self, path: String, *, flags: Int, busy_timeout_ms: Int = 0
     ) raises:
         """Open a database with explicit ``SQLITE_OPEN_*`` flags."""
-        var ffi = Sqlite3FFI.shared()
-        var handle = ffi.open(path, flags, busy_timeout_ms)
+        var ffi = Sqlite3FFI.shared_ptr()
+        var handle = ffi[].open(path, flags, busy_timeout_ms)
         self._conn = ArcPointer(_ConnState(handle, ffi, cache_capacity=64))
 
     def __init__(out self, path: String, *, config: DatabaseConfig) raises:
         """Open and tune a database according to ``config``."""
-        var ffi = Sqlite3FFI.shared()
-        var handle = ffi.open(path, config.flags, config.busy_timeout_ms)
+        var ffi = Sqlite3FFI.shared_ptr()
+        var handle = ffi[].open(path, config.flags, config.busy_timeout_ms)
         self._conn = ArcPointer(
             _ConnState(handle, ffi, cache_capacity=config.cache_capacity)
         )
         var is_readonly = (config.flags & SQLITE_OPEN_READONLY) != 0
         if not is_readonly:
-            if config.wal_mode and path != ":memory:":
-                ffi.exec(handle, "PRAGMA journal_mode=WAL")
+            if config.exclusive_locking:
+                ffi[].exec(handle, "PRAGMA locking_mode=EXCLUSIVE")
+            if config.journal_off:
+                ffi[].exec(handle, "PRAGMA journal_mode=OFF")
+            elif config.wal_mode and path != ":memory:":
+                ffi[].exec(handle, "PRAGMA journal_mode=WAL")
             if config.synchronous.byte_length() > 0:
-                ffi.exec(handle, "PRAGMA synchronous=" + config.synchronous)
+                ffi[].exec(handle, "PRAGMA synchronous=" + config.synchronous)
             if config.foreign_keys:
-                ffi.exec(handle, "PRAGMA foreign_keys=ON")
+                ffi[].exec(handle, "PRAGMA foreign_keys=ON")
             if config.temp_store_memory:
-                ffi.exec(handle, "PRAGMA temp_store=MEMORY")
+                ffi[].exec(handle, "PRAGMA temp_store=MEMORY")
             if config.cache_size_kib > 0:
-                ffi.exec(
+                ffi[].exec(
                     handle,
                     "PRAGMA cache_size=-" + String(config.cache_size_kib),
                 )
             if config.mmap_size_bytes > 0 and path != ":memory:":
-                ffi.exec(
+                ffi[].exec(
                     handle,
                     "PRAGMA mmap_size=" + String(config.mmap_size_bytes),
                 )
@@ -759,7 +797,7 @@ struct Database(Movable):
     def execute(self, sql: StringSpan) raises:
         """Execute one or more semicolon-separated SQL statements with no rows.
         """
-        self._conn[].ffi.exec(self._conn[].handle, sql)
+        self._conn[].ffi[].exec(self._conn[].handle, sql)
 
     def execute_params[
         origin: Origin
@@ -893,38 +931,38 @@ struct Database(Movable):
     def in_transaction(self) -> Bool:
         """Return ``True`` if a transaction is currently active on this connection.
         """
-        return not self._conn[].ffi.get_autocommit(self._conn[].handle)
+        return not self._conn[].ffi[].get_autocommit(self._conn[].handle)
 
     # -- connection inspection & PRAGMAs -------------------------------------
 
     @always_inline
     def last_insert_rowid(self) -> Int:
         """Rowid of the most recent successful ``INSERT`` on this connection."""
-        return self._conn[].ffi.last_insert_rowid(self._conn[].handle)
+        return self._conn[].ffi[].last_insert_rowid(self._conn[].handle)
 
     @always_inline
     def changes(self) -> Int:
         """Number of rows modified by the most recent DML statement."""
-        return self._conn[].ffi.changes(self._conn[].handle)
+        return self._conn[].ffi[].changes(self._conn[].handle)
 
     @always_inline
     def total_changes(self) -> Int:
         """Total rows modified since this connection was opened."""
-        return self._conn[].ffi.total_changes(self._conn[].handle)
+        return self._conn[].ffi[].total_changes(self._conn[].handle)
 
     def last_error(self) -> String:
         """Return the most recent error message for this connection."""
-        return self._conn[].ffi.errmsg(self._conn[].handle)
+        return self._conn[].ffi[].errmsg(self._conn[].handle)
 
     @always_inline
     def last_error_code(self) -> Int:
         """Return the most recent extended error code for this connection."""
-        return self._conn[].ffi.extended_errcode(self._conn[].handle)
+        return self._conn[].ffi[].extended_errcode(self._conn[].handle)
 
     def sqlite_version(self) -> String:
         """Return the runtime SQLite C library version string (e.g. ``3.55.0``).
         """
-        return self._conn[].ffi.libversion()
+        return self._conn[].ffi[].libversion()
 
     def enable_wal(self) raises -> String:
         """Switch the database to WAL journal mode and return the active mode.
@@ -940,13 +978,13 @@ struct Database(Movable):
 
     def set_busy_timeout(self, ms: Int) raises:
         """Update the lock-retry timeout in milliseconds."""
-        var rc = Int(self._conn[].ffi.busy_timeout(self._conn[].handle, ms))
+        var rc = Int(self._conn[].ffi[].busy_timeout(self._conn[].handle, ms))
         if rc != SQLITE_OK:
             raise sqlite_error(
                 rc,
                 "sqlite3_busy_timeout failed",
-                self._conn[].ffi.errmsg(self._conn[].handle),
-                self._conn[].ffi.extended_errcode(self._conn[].handle),
+                self._conn[].ffi[].errmsg(self._conn[].handle),
+                self._conn[].ffi[].extended_errcode(self._conn[].handle),
             )
 
     def pragma(self, statement: StringSpan) raises -> Optional[Row]:
@@ -960,7 +998,7 @@ struct Database(Movable):
     def interrupt(self):
         """Interrupt any currently running SQLite operation on this connection.
         """
-        self._conn[].ffi.interrupt(self._conn[].handle)
+        self._conn[].ffi[].interrupt(self._conn[].handle)
 
     # -- statement cache introspection ---------------------------------------
 
