@@ -125,9 +125,11 @@ See [Performance](docs/performance.md) for head-to-head raw C `-O3` & Python `sq
 | [2. Transactions & Savepoints](docs/tutorial/02-transactions-and-savepoints.md) | `with db.transaction() as tx:`, `TransactionMode`, and nested savepoints |
 | [3. ORM & Query Builder](docs/tutorial/03-orm-and-query-builder.md) | Zero-boilerplate models, `Table[T]`, `Query[T]`, and custom `SqlCodec` |
 | [4. Relations & Migrations](docs/tutorial/04-relations-and-migrations.md) | Foreign keys, N+1-free preloading, typed `inner_join[A, B]`, and `Migrator` |
-| [5. Advanced SQLite](docs/tutorial/05-advanced-sqlite.md) | `DatabaseConfig.fast_wal()`, Online Backup API, and pure-Mojo scalar UDFs |
+| [5. Advanced SQLite](docs/tutorial/05-advanced-sqlite.md) | `DatabaseConfig.fast_wal()` / `fast_memory()`, RFC 3986 URIs, Online Backup, and scalar UDFs |
+| [6. End-to-End Application](docs/tutorial/06-end-to-end-app.md) | Complete WAL project/task tracker tying every layer together |
 | [Architecture](docs/architecture.md) | Three-layer design, `ArcPointer[_ConnState]`, and Excalidraw diagrams |
-| [Performance](docs/performance.md) | Measured throughput tables and hot-path checklist |
+| [Performance](docs/performance.md) | Measured C `-O3` & Python `sqlite3` throughput tables and hot-path checklist |
+| [Standards & RFC Compliance](docs/standards-and-compliance.md) | RFC 3986, RFC 3629, IEEE 754, SQL-92, SQL:1999 & SQLite C-API matrix |
 
 ## Examples
 
@@ -148,7 +150,7 @@ Run any of the 10 self-contained examples via `pixi run example-01` .. `pixi run
 
 ```bash
 pixi run precompile-check  # verify warning-free compilation with -Werror
-pixi run tests             # run db, orm, and relations/migrations test suites (129 tests)
+pixi run tests             # run all 5 suites: db, orm, relations, RFC compliance & tutorial snippets (146 tests)
 pixi run test-fuzz         # run 16,500 property-based fuzz trials (mozz)
 pixi run examples          # run all 10 examples
 pixi run bench             # run compiled throughput benchmarks

@@ -7,13 +7,13 @@ summary: Foreign keys with ON DELETE actions, belongs_to/has_many, N+1-free batc
 
 # 4. Relations and migrations
 
-Real applications rarely have a single table. `sqlite.orm` models relational integrity directly in SQLite (with real `FOREIGN KEY` constraints) and gives you fast, type-safe ways to load associated records and evolve schemas over time.
+Real applications rarely have a single table. `sqlite.orm` models relational integrity directly in SQLite (with real `FOREIGN KEY` constraints) and gives you fast, type-safe ways to load associated records without N+1 queries and evolve schemas safely over time.
 
 ![Batch preloading and typed INNER JOIN](../diagrams/orm-relations-preload.excalidraw.svg)
 
 ## Foreign keys and `OnDelete` actions
 
-Always enable foreign keys on the connection — either via `DatabaseConfig(foreign_keys=True)` / `DatabaseConfig.fast_wal()` or `db.enable_foreign_keys()`. Then declare `ForeignKey` constraints on `TableOptions`:
+Always enable foreign key enforcement on the connection — either via `DatabaseConfig(foreign_keys=True)` / `DatabaseConfig.fast_wal()` or `db.enable_foreign_keys()`. Then declare `ForeignKey` constraints on `TableOptions`:
 
 ```mojo
 from sqlite import (
@@ -50,16 +50,26 @@ posts.create()
 posts.create_index("idx_posts_author_id", "author_id")
 ```
 
-Supported `OnDelete` enum variants: `NoAction`, `Restrict`, `Cascade`, `SetNull`, `SetDefault`.
+All five SQLite `ON DELETE` referential actions are represented as the `OnDelete` enum:
+
+| Variant | SQL clause | Behavior when parent row is deleted |
+|---|---|---|
+| `OnDelete.NoAction` | `ON DELETE NO ACTION` | Reject delete if any child still references the parent |
+| `OnDelete.Restrict` | `ON DELETE RESTRICT` | Immediately forbid deletion while children exist |
+| `OnDelete.Cascade` | `ON DELETE CASCADE` | Automatically delete all referencing child rows |
+| `OnDelete.SetNull` | `ON DELETE SET NULL` | Set the child's nullable FK column to `NULL` |
+| `OnDelete.SetDefault` | `ON DELETE SET DEFAULT` | Reset the child's FK column to its default value |
+
+Violating a foreign-key constraint raises `SqliteError` with `extended_code == SQLITE_CONSTRAINT_FOREIGNKEY` (`787`).
 
 ## Single-entity loaders: `belongs_to` & `has_many`
 
-When you have a single parent or child in hand:
+When you already have a single parent or child in hand:
 
 ```mojo
 from sqlite import belongs_to, has_many
 
-var author = belongs_to[Author](db, "authors", post.author_id)         # Optional[Author]
+var author = belongs_to[Author](db, "authors", post.author_id)  # Optional[Author]
 var their_posts = has_many[Post](db, "posts", author_id=1, fk_col="author_id")
 ```
 
@@ -87,9 +97,11 @@ for aid in author_ids:
 var parents_by_id = preload_belongs_to[Author](db, "authors", fk_ids)
 ```
 
+> Always index foreign-key columns (e.g. `posts.create_index("idx_posts_author_id", "author_id")`) so `IN (...)` preload queries perform fast B-tree index probes instead of table scans.
+
 ## Typed two-struct joins: `inner_join[A, B]`
 
-When you want both sides of a relationship in a single SQL `INNER JOIN` scan, `inner_join[A, B]` projects all fields of `A` followed by all fields of `B` and decodes each row directly into `JoinedRow[A, B]` with zero intermediate `Row` allocation:
+When you want both sides of a relationship in a single SQL `INNER JOIN` scan, `inner_join[A, B]` projects all fields of `A` followed by all fields of `B` and decodes each row directly into `JoinedRow[A, B]` (`pair.left: A`, `pair.right: B`) with zero intermediate `Row` allocation:
 
 ```mojo
 from sqlite import inner_join
@@ -129,11 +141,12 @@ migrator.add(
     'ALTER TABLE "authors" DROP COLUMN "bio"',
 )
 
+print("Pending:", migrator.pending_count())
 var applied = migrator.migrate()        # idempotent: only runs pending versions
 print("Current schema version:", migrator.current_version())
 
-_ = migrator.rollback_last()            # rolls back version 2 atomically
-_ = migrator.rollback_to(0)             # rolls back remaining versions > 0
+_ = migrator.rollback_last()            # rolls back version 2 atomically (returns Bool)
+_ = migrator.rollback_to(0)             # rolls back all remaining versions > 0 (returns Int)
 ```
 
 **Next:** [5. Advanced SQLite](05-advanced-sqlite.md)

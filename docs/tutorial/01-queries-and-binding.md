@@ -2,18 +2,44 @@
 title: "1. Queries & Binding"
 section: Tutorial
 order: 1
-summary: Prepared statements, LRU caching, positional and named parameters, SqlValue, Row column-name access, and zero-copy streaming.
+summary: Opening connections (in-memory, WAL, readonly, RFC 3986 URIs), MRU/LRU prepared statement caching, all 5 SQLite parameter syntaxes, Row vs zero-copy streaming, SqlValue, and structured error handling.
 ---
 
 # 1. Queries and binding
 
-This tutorial covers Layer 2's core query APIs: executing statements safely, reusing compiled statements from the LRU cache, working with all five SQLite storage classes, and choosing between ergonomic `Row` iteration and zero-copy streaming.
+This chapter covers Layer 2's core driver APIs: opening connections, preparing and caching SQL statements, binding all five SQLite parameter syntaxes, reading results ergonomically or at zero-copy speed, working with every SQLite storage class, and inspecting structured error codes.
 
-## Prepared statements and LRU caching
+## Opening a database
 
-Always bind untrusted values through SQLite parameters (`?`, `:name`, `@name`, `$name`) rather than string interpolation.
+Choose the constructor that matches your workload:
 
-Use `db.prepare_cached(sql)` for any query executed more than once. On destruction, the `Statement` resets itself, clears bindings, and returns its compiled `sqlite3_stmt*` handle (prepared with `SQLITE_PREPARE_PERSISTENT`) to `Database`'s MRU/LRU cache in O(1) time:
+```mojo
+from sqlite import Database, DatabaseConfig
+
+# 1. Transient in-memory database (64-slot MRU/LRU cache, SQLITE_OPEN_NOMUTEX)
+var mem = Database.in_memory()
+
+# 2. Maximum-throughput in-memory analytics / scratch DB
+var scratch = Database(":memory:", config=DatabaseConfig.fast_memory())
+
+# 3. Production file-backed WAL database (WAL, synchronous=NORMAL, FK=ON, 64 MiB cache, 256 MiB mmap)
+var app = Database("app.db", config=DatabaseConfig.fast_wal())
+
+# 4. Strict read-only connection (never creates missing files; rejects writes with SQLITE_READONLY)
+var ro = Database.open_readonly("app.db", busy_timeout_ms=5000)
+
+# 5. RFC 3986 SQLite URI filename (e.g. shared-cache in-memory DB across two connections)
+var c1 = Database.open_uri("file:shared_app?mode=memory&cache=shared")
+var c2 = Database.open_uri("file:shared_app?mode=memory&cache=shared")
+```
+
+> **Thread safety (`SQLITE_OPEN_NOMUTEX`):** Mojo's `Database` is single-connection-per-thread (non-`Copyable`), so connections open in SQLite's multi-thread mode by default. Multiple threads can safely open separate `Database` instances pointing to the same WAL file; pass `SQLITE_OPEN_FULLMUTEX` explicitly only if you share a raw handle across threads.
+
+## Prepared statements and MRU/LRU caching
+
+Always pass user values through SQLite bind parameters — never interpolate values into SQL strings.
+
+Use `db.prepare_cached(sql)` for any statement that runs more than once. On destruction, the `Statement` resets itself and returns its compiled `sqlite3_stmt*` handle (compiled with `SQLITE_PREPARE_PERSISTENT`) to `Database`'s MRU/LRU cache in O(1) time (~7 ns overhead on repeat calls):
 
 ```mojo
 from sqlite import Database, SqlValue
@@ -39,13 +65,29 @@ def main() raises:
     _ = ins.exec()
 ```
 
-You can inspect cache efficiency at any time via `db.cache_hits()`, `db.cache_misses()`, and `db.cache_size()`, or flush idle entries with `db.clear_statement_cache()`.
+### Parameter syntax & introspection
 
-> **Re-entrancy guarantee:** Calling `db.prepare_cached(sql)` twice simultaneously for the exact same SQL safely checks out the cached handle for the first statement and compiles an independent handle for the second — two overlapping cursors never alias.
+SQLite supports five parameter styles, all supported natively by `Statement`:
+
+| Syntax | Example | Binding method |
+|---|---|---|
+| Anonymous positional | `?` | `bind_int(1, ...)`, `bind_text(2, ...)` (1-based!) |
+| Numbered positional | `?1`, `?2` | `bind_int(1, ...)`, `bind_int(2, ...)` |
+| Colon-named | `:tag` | `bind_named_text(":tag", ...)` |
+| At-named | `@label` | `bind_named_text("@label", ...)` |
+| Dollar-named | `$amt` | `bind_named_float("$amt", ...)` |
+
+Key SQLite C-API invariants enforced by `Statement`:
+
+- **Unbound parameters default to `NULL`.** Call `stmt.clear_bindings()` between executions if you need to reset previously bound slots back to `NULL`; `stmt.reset()` rewinds the cursor without clearing bindings.
+- **Duplicate named parameters** (e.g. `WHERE a = :tag OR b = :tag`) share one parameter index, so a single `bind_named_text(":tag", ...)` binds all occurrences.
+- **Introspection:** Inspect compiled statements via `stmt.param_count()`, `stmt.param_name(idx)`, `stmt.param_index(":name")`, and `stmt.is_readonly()`.
+- **Empty / comment-only SQL:** `db.prepare("")` and `db.prepare("-- comment")` raise immediately with `SQLITE_MISUSE` instead of returning a null statement handle.
+- **Cache telemetry & re-entrancy:** Inspect `db.cache_hits()`, `db.cache_misses()`, and `db.cache_size()`, or flush idle handles with `db.clear_statement_cache()`. Checking out the same SQL twice concurrently is completely safe — the second call compiles an independent handle so active cursors never alias.
 
 ## Convenience one-liners
 
-For single-shot queries and updates, `Database` exposes cached helpers that accept a `List[SqlValue]`:
+For single-shot queries and updates, `Database` provides cached helpers accepting `List[SqlValue]` (or `Span[SqlValue]`):
 
 ```mojo
 var params = List[SqlValue]()
@@ -59,11 +101,11 @@ var all_rows = db.query_all("SELECT id, name, price FROM items ORDER BY id")
 
 ## Reading rows: ergonomic vs zero-copy
 
-`sqlite` gives you two distinct read APIs depending on whether you optimize for ergonomics or maximum throughput:
+Choose the API that fits your loop:
 
-### Ergonomic: `for row in stmt.rows():`
+### 1. Ergonomic: `for row in stmt.rows():`
 
-`stmt.rows()` returns a lazy `RowIter` that materializes one compact `Row` per step with both positional (`row.int_val(0)`) and by-name (`row.text_by_name("name")`) accessors:
+`stmt.rows()` returns a lazy `RowIter` yielding one compact `Row` per step with both positional (`row.int_val(0)`) and by-name (`row.text_by_name("name")`) accessors, plus `row.is_null(col)`, `row.col_type(col)`, `row.col_name(col)`, and `row.value(col)`:
 
 ```mojo
 var q = db.prepare_cached("SELECT id, name, price FROM items ORDER BY id")
@@ -75,9 +117,9 @@ for row in q.rows():
     )
 ```
 
-### Zero-copy hot path: `step_row()` + `column_*_span()`
+### 2. Zero-copy hot path: `step_row()` + `column_*_span()`
 
-On analytics scans or tight loops, skip `Row` allocation completely by stepping directly on the `Statement`:
+On analytics scans or tight loops, skip `Row` allocation completely by stepping directly on `Statement` (~16.87M wide-text rows/sec):
 
 ```mojo
 var q = db.prepare_cached("SELECT id, payload FROM logs")
@@ -88,9 +130,11 @@ while q.step_row():
     total_bytes += len(span)
 ```
 
-`column_text_span()` and `column_blob_span()` borrow SQLite's internal row buffer with **zero heap allocations** (valid until the next `step_row()`, `reset()`, or statement destruction). All `TEXT` reads use `sqlite3_column_bytes`, so strings with embedded NUL bytes round-trip losslessly.
+- `column_text_span(col)` and `column_blob_span(col)` borrow SQLite's internal row buffer with **zero heap allocations** (valid until the next `step_row()`, `reset()`, or statement destruction).
+- `append_column_text(col, out_str)` appends text bytes straight into a caller-reused `String` buffer without intermediate allocations.
+- `bind_text_static(idx, s)` and `bind_blob_static(idx, span)` pass `SQLITE_STATIC` (`0`) when your Mojo buffer outlives `step_row()`, eliminating SQLite's internal copy.
 
-## Matching on `SqlValue` and `ColumnType`
+## Storage classes, `SqlValue`, UTF-8, and numeric edge cases
 
 `SqlValue` is a native Mojo `union` covering all five SQLite storage classes, and `ColumnType` is a native Mojo `enum`:
 
@@ -111,8 +155,14 @@ def format_value(val: SqlValue) -> String:
             return "BLOB(" + String(len(b)) + "B)"
 ```
 
+Standards-compliant storage-class edge cases handled automatically:
+
+- **RFC 3629 UTF-8 & embedded NUL bytes:** All `TEXT` reads call `sqlite3_column_text` followed by `sqlite3_column_bytes`, preserving multi-byte Unicode (1/2/3/4-byte sequences, BOM, combining marks) and embedded `\0` bytes losslessly.
+- **Empty `TEXT` (`""`) vs empty `BLOB` (`X''`) vs `NULL`:** Binding an empty `String` or empty `List[UInt8]` always preserves SQL `'text'` / `'blob'` storage class — never silently degrading to SQL `'null'`.
+- **IEEE 754 `REAL` & 64-bit `INTEGER`:** Full `Int64` range (`-9223372036854775808` .. `9223372036854775807`), `±Inf`, and subnormals round-trip cleanly; per SQLite specification, IEEE 754 `NaN` converts to SQL `NULL`.
+
 ## Structured error handling
 
-Every failing SQLite C call raises an error formatted via `SqliteError`, including both the primary result code (`code`), the extended result code (`extended_code`, e.g. `SQLITE_CONSTRAINT_UNIQUE`), SQLite's `errmsg`, and the failing SQL string when applicable. You can also inspect `db.last_error()` and `db.last_error_code()` on the connection.
+Every failing SQLite C call raises an error formatted via `SqliteError`, carrying both primary (`code`, e.g. `SQLITE_CONSTRAINT` = `19`) and extended (`extended_code`, e.g. `SQLITE_CONSTRAINT_UNIQUE` = `2067`, `SQLITE_CONSTRAINT_FOREIGNKEY` = `787`, `SQLITE_CONSTRAINT_DATATYPE` = `3091`) result codes, SQLite's `errmsg`, and the failing SQL string. You can also inspect `db.last_error()` and `db.last_error_code()` directly on the connection.
 
 **Next:** [2. Transactions & Savepoints](02-transactions-and-savepoints.md)
