@@ -58,10 +58,12 @@ docs-build         = "mojodoc build ./sqlite --out-dir target/doc --base-url htt
 
 [tasks]
 # Tests
-tests          = "mojo $MOJO_FLAGS tests/test_db.mojo && mojo $MOJO_FLAGS tests/test_orm.mojo && mojo $MOJO_FLAGS tests/test_relations_migrations.mojo"
+tests          = "mojo $MOJO_FLAGS tests/test_db.mojo && mojo $MOJO_FLAGS tests/test_orm.mojo && mojo $MOJO_FLAGS tests/test_relations_migrations.mojo && mojo $MOJO_FLAGS tests/test_standards_compliance.mojo && mojo $MOJO_FLAGS tests/test_tutorial_snippets.mojo"
 test-db        = "mojo $MOJO_FLAGS tests/test_db.mojo"
 test-orm       = "mojo $MOJO_FLAGS tests/test_orm.mojo"
 test-relations = "mojo $MOJO_FLAGS tests/test_relations_migrations.mojo"
+test-standards = "mojo $MOJO_FLAGS tests/test_standards_compliance.mojo"
+test-tutorial  = "mojo $MOJO_FLAGS tests/test_tutorial_snippets.mojo"
 test-fuzz      = "mojo $MOJO_FLAGS tests/test_fuzz.mojo"
 
 # Examples (run individually or all at once)

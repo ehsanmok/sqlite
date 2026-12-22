@@ -33,6 +33,7 @@ from std.sys.info import CompilationTarget
 
 from .error import (
     SQLITE_OK,
+    SQLITE_MISUSE,
     SQLITE_ROW,
     SQLITE_DONE,
     SQLITE_OPEN_READONLY,
@@ -567,6 +568,17 @@ struct Sqlite3FFI(Copyable, Movable):
                 self.extended_errcode(db),
                 String(sql),
             )
+        if stmt_handle == 0:
+            raise sqlite_error(
+                SQLITE_MISUSE,
+                (
+                    "sqlite3_prepare_v2: empty or comment-only SQL contains no"
+                    " executable statement"
+                ),
+                "",
+                SQLITE_MISUSE,
+                String(sql),
+            )
         return stmt_handle
 
     def prepare_v3(
@@ -591,6 +603,17 @@ struct Sqlite3FFI(Copyable, Movable):
                 "sqlite3_prepare_v3 failed",
                 self.errmsg(db),
                 self.extended_errcode(db),
+                String(sql),
+            )
+        if stmt_handle == 0:
+            raise sqlite_error(
+                SQLITE_MISUSE,
+                (
+                    "sqlite3_prepare_v3: empty or comment-only SQL contains no"
+                    " executable statement"
+                ),
+                "",
+                SQLITE_MISUSE,
                 String(sql),
             )
         return stmt_handle
@@ -643,10 +666,13 @@ struct Sqlite3FFI(Copyable, Movable):
         """Bind UTF-8 text to parameter ``idx`` (``SQLITE_TRANSIENT``, zero Mojo copy).
         """
         var bytes = val.as_bytes()
+        var ptr = Int(bytes.unsafe_ptr())
+        if len(bytes) == 0 and ptr == 0:
+            ptr = 1
         var rc = self._fn_bind_text(
             stmt,
             Int32(idx),
-            Int(bytes.unsafe_ptr()),
+            ptr,
             Int32(len(bytes)),
             SQLITE_TRANSIENT,
         )
@@ -661,10 +687,13 @@ struct Sqlite3FFI(Copyable, Movable):
         bindings are cleared or replaced.
         """
         var bytes = val.as_bytes()
+        var ptr = Int(bytes.unsafe_ptr())
+        if len(bytes) == 0 and ptr == 0:
+            ptr = 1
         var rc = self._fn_bind_text(
             stmt,
             Int32(idx),
-            Int(bytes.unsafe_ptr()),
+            ptr,
             Int32(len(bytes)),
             SQLITE_STATIC,
         )
@@ -677,10 +706,13 @@ struct Sqlite3FFI(Copyable, Movable):
     ](self, stmt: Int, idx: Int, val: Span[UInt8, origin]) raises:
         """Bind a BLOB span to parameter ``idx`` (``SQLITE_TRANSIENT``, zero Mojo copy).
         """
+        var ptr = Int(val.unsafe_ptr())
+        if len(val) == 0 and ptr == 0:
+            ptr = 1
         var rc = self._fn_bind_blob(
             stmt,
             Int32(idx),
-            Int(val.unsafe_ptr()),
+            ptr,
             Int32(len(val)),
             SQLITE_TRANSIENT,
         )
@@ -693,10 +725,13 @@ struct Sqlite3FFI(Copyable, Movable):
     ](self, stmt: Int, idx: Int, val: Span[UInt8, origin]) raises:
         """Bind a BLOB span using ``SQLITE_STATIC`` (zero copy on both sides).
         """
+        var ptr = Int(val.unsafe_ptr())
+        if len(val) == 0 and ptr == 0:
+            ptr = 1
         var rc = self._fn_bind_blob(
             stmt,
             Int32(idx),
-            Int(val.unsafe_ptr()),
+            ptr,
             Int32(len(val)),
             SQLITE_STATIC,
         )
@@ -996,16 +1031,18 @@ struct Sqlite3FFI(Copyable, Movable):
     def result_text(self, ctx: Int, val: StringSpan):
         """Set a UTF-8 text return value on a ``sqlite3_context*``."""
         var bytes = val.as_bytes()
-        self._fn_res_text(
-            ctx, Int(bytes.unsafe_ptr()), Int32(len(bytes)), SQLITE_TRANSIENT
-        )
+        var ptr = Int(bytes.unsafe_ptr())
+        if len(bytes) == 0 and ptr == 0:
+            ptr = 1
+        self._fn_res_text(ctx, ptr, Int32(len(bytes)), SQLITE_TRANSIENT)
 
     @always_inline
     def result_blob[origin: Origin](self, ctx: Int, val: Span[UInt8, origin]):
         """Set a BLOB return value on a ``sqlite3_context*``."""
-        self._fn_res_blob(
-            ctx, Int(val.unsafe_ptr()), Int32(len(val)), SQLITE_TRANSIENT
-        )
+        var ptr = Int(val.unsafe_ptr())
+        if len(val) == 0 and ptr == 0:
+            ptr = 1
+        self._fn_res_blob(ctx, ptr, Int32(len(val)), SQLITE_TRANSIENT)
 
     @always_inline
     def result_null(self, ctx: Int):

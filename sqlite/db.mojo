@@ -33,6 +33,7 @@ from .error import (
     SQLITE_OPEN_READONLY,
     SQLITE_OPEN_READWRITE,
     SQLITE_OPEN_CREATE,
+    SQLITE_OPEN_URI,
     SQLITE_OPEN_NOMUTEX,
     sqlite_error,
 )
@@ -791,6 +792,32 @@ struct Database(Movable):
     ) raises -> Database:
         """Open an existing database file in read-only mode."""
         return Database(path, config=DatabaseConfig.readonly(busy_timeout_ms))
+
+    @staticmethod
+    def open_uri(
+        uri: String,
+        *,
+        readonly: Bool = False,
+        busy_timeout_ms: Int = 5000,
+        cache_capacity: Int = 64,
+    ) raises -> Database:
+        """Open a database using an RFC 3986 SQLite URI filename (``SQLITE_OPEN_URI``).
+
+        Supports query parameters such as ``?mode=ro``, ``?mode=memory&cache=shared``,
+        ``?immutable=1``, and percent-encoded paths (e.g. ``%20`` for spaces).
+        """
+        var base_flags = (
+            SQLITE_OPEN_READONLY if readonly else SQLITE_OPEN_READWRITE
+            | SQLITE_OPEN_CREATE
+        )
+        return Database(
+            uri,
+            config=DatabaseConfig(
+                flags=base_flags | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+                busy_timeout_ms=busy_timeout_ms,
+                cache_capacity=cache_capacity,
+            ),
+        )
 
     # -- SQL execution & statement preparation -------------------------------
 

@@ -44,14 +44,19 @@ comptime SQLITE_ROW = 100
 comptime SQLITE_DONE = 101
 
 # -----------------------------------------------------------------------
-# Extended constraint codes
+# Extended result codes (constraints & busy states)
 # -----------------------------------------------------------------------
 
+comptime SQLITE_BUSY_RECOVERY = SQLITE_BUSY | (1 << 8)
+comptime SQLITE_BUSY_SNAPSHOT = SQLITE_BUSY | (2 << 8)
 comptime SQLITE_CONSTRAINT_CHECK = SQLITE_CONSTRAINT | (1 << 8)
 comptime SQLITE_CONSTRAINT_FOREIGNKEY = SQLITE_CONSTRAINT | (3 << 8)
 comptime SQLITE_CONSTRAINT_NOTNULL = SQLITE_CONSTRAINT | (5 << 8)
 comptime SQLITE_CONSTRAINT_PRIMARYKEY = SQLITE_CONSTRAINT | (6 << 8)
+comptime SQLITE_CONSTRAINT_TRIGGER = SQLITE_CONSTRAINT | (7 << 8)
 comptime SQLITE_CONSTRAINT_UNIQUE = SQLITE_CONSTRAINT | (8 << 8)
+comptime SQLITE_CONSTRAINT_ROWID = SQLITE_CONSTRAINT | (10 << 8)
+comptime SQLITE_CONSTRAINT_DATATYPE = SQLITE_CONSTRAINT | (12 << 8)
 
 # -----------------------------------------------------------------------
 # sqlite3_open_v2 flags
@@ -197,6 +202,11 @@ struct SqliteError(Copyable, Movable, Writable):
     def is_foreign_key_violation(self) -> Bool:
         """True if the error is a ``FOREIGN KEY`` constraint violation."""
         return self.extended_code == SQLITE_CONSTRAINT_FOREIGNKEY
+
+    def is_datatype_violation(self) -> Bool:
+        """True if the error is a ``STRICT`` table ``DATATYPE`` constraint violation.
+        """
+        return self.extended_code == SQLITE_CONSTRAINT_DATATYPE
 
     def is_readonly(self) -> Bool:
         """True if the database was opened read-only."""
