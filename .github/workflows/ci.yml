@@ -37,5 +37,11 @@ jobs:
           cache: false
           post-cleanup: false
 
-      - name: Run tests
+      - name: Precompile check (-Werror)
+        run: pixi run precompile-check
+
+      - name: Run unit & integration tests
         run: pixi run tests
+
+      - name: Run examples
+        run: pixi run examples

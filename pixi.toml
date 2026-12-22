@@ -1,14 +1,18 @@
 [workspace]
 authors = ["ehsanmok <ehsanmok@users.noreply.github.com>"]
-channels = ["https://prefix.dev/mojo-forge", "https://conda.modular.com/max", "conda-forge"]
+channels = [
+  "https://prefix.dev/mojo-forge",
+  "https://conda.modular.com/max",
+  "conda-forge",
+]
 name = "sqlite"
 platforms = ["linux-64", "osx-arm64"]
-version = "0.2.3"
+version = "0.3.0"
 preview = ["pixi-build"]
 
 [package]
 name = "sqlite"
-version = "0.2.3"
+version = "0.3.0"
 publish = true
 
 [package.build]
@@ -27,13 +31,17 @@ backend = { name = "pixi-build-rattler-build", version = ">=0.3.13" }
 
 [dependencies]
 mojo = ">=1.3.0,<2.0.0"
-morph = ">=0.2.3,<0.3"
 libsqlite = ">=3.45"
 
 [feature.dev.dependencies]
 pre-commit = ">=4.2.0,<5"
-mojodoc = { git = "https://github.com/ehsanmok/mojodoc.git", tag = "v0.1.3" }
 mozz = ">=0.2.3,<0.3"
+
+[feature.dev.target.linux-64.dependencies]
+mojodoc = ">=0.3.0,<0.4"
+
+[feature.dev.target.osx-arm64.dependencies]
+mojodoc = ">=0.3.0,<0.4"
 
 [activation]
 env = { MOJO_FLAGS = "-I ." }
@@ -42,17 +50,19 @@ env = { MOJO_FLAGS = "-I ." }
 default = { features = ["dev"], solve-group = "default" }
 dev     = { features = ["dev"], solve-group = "default" }
 
-[tasks]
-# Format
+[feature.dev.tasks]
 install-pre-commit = "pre-commit install"
-format = { cmd = "mojo format sqlite tests examples benchmark", depends-on = ["install-pre-commit"] }
-format-check = "mojo format --check sqlite tests examples benchmark"
+format             = "mojo format sqlite tests examples benchmark"
+docs               = "mojodoc serve ./sqlite --open"
+docs-build         = "mojodoc build ./sqlite --out-dir target/doc --base-url https://ehsanmok.github.io/sqlite/"
 
+[tasks]
 # Tests
-tests     = "mojo $MOJO_FLAGS tests/test_db.mojo && mojo $MOJO_FLAGS tests/test_orm.mojo"
-test-db   = "mojo $MOJO_FLAGS tests/test_db.mojo"
-test-orm  = "mojo $MOJO_FLAGS tests/test_orm.mojo"
-test-fuzz = "mojo $MOJO_FLAGS tests/test_fuzz.mojo"
+tests          = "mojo $MOJO_FLAGS tests/test_db.mojo && mojo $MOJO_FLAGS tests/test_orm.mojo && mojo $MOJO_FLAGS tests/test_relations_migrations.mojo"
+test-db        = "mojo $MOJO_FLAGS tests/test_db.mojo"
+test-orm       = "mojo $MOJO_FLAGS tests/test_orm.mojo"
+test-relations = "mojo $MOJO_FLAGS tests/test_relations_migrations.mojo"
+test-fuzz      = "mojo $MOJO_FLAGS tests/test_fuzz.mojo"
 
 # Examples (run individually or all at once)
 example-01 = "mojo $MOJO_FLAGS examples/01_hello_sqlite.mojo"
@@ -62,11 +72,14 @@ example-04 = "mojo $MOJO_FLAGS examples/04_orm_basics.mojo"
 example-05 = "mojo $MOJO_FLAGS examples/05_orm_optional.mojo"
 example-06 = "mojo $MOJO_FLAGS examples/06_contacts_app.mojo"
 example-07 = "mojo $MOJO_FLAGS examples/07_transactions.mojo"
-examples   = { depends-on = ["example-01", "example-02", "example-03", "example-04", "example-05", "example-06", "example-07"] }
+example-08 = "mojo $MOJO_FLAGS examples/08_query_builder_and_crud.mojo"
+example-09 = "mojo $MOJO_FLAGS examples/09_relations_and_migrations.mojo"
+example-10 = "mojo $MOJO_FLAGS examples/10_udf_and_backup.mojo"
+examples   = { depends-on = ["example-01", "example-02", "example-03", "example-04", "example-05", "example-06", "example-07", "example-08", "example-09", "example-10"] }
 
-# Benchmark
-bench = "mojo $MOJO_FLAGS benchmark/bench.mojo"
+# Benchmark (compiled for representative runtime throughput)
+bench = "bash -c 'mojo build $MOJO_FLAGS benchmark/bench.mojo -o /tmp/sqlite_bench && /tmp/sqlite_bench && rm -f /tmp/sqlite_bench'"
 
-# Docs
-docs       = "mojodoc ./sqlite --open"
-docs-build = "mojodoc ./sqlite --out-dir target/doc --base-url /sqlite/"
+# Quality gates
+precompile-check = "mojo precompile -Werror sqlite -o /tmp/sqlite.mojoc && rm -f /tmp/sqlite.mojoc"
+format-check     = "bash -c 'mojo format sqlite tests examples benchmark && git diff --exit-code sqlite tests examples benchmark || (echo \"Error: Code is not formatted. Run pixi run -e dev format to fix.\" && exit 1)'"
