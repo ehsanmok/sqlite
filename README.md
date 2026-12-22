@@ -1,221 +1,158 @@
-# sqlite
+<p align="center">
+  <img src="docs/logo.svg" alt="sqlite logo" width="104" height="104">
+</p>
 
-[![CI](https://github.com/ehsanmok/sqlite/actions/workflows/ci.yml/badge.svg)](https://github.com/ehsanmok/sqlite/actions)
-[![Docs](https://github.com/ehsanmok/sqlite/actions/workflows/docs.yaml/badge.svg)](https://ehsanmok.github.io/sqlite)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<h1 align="center">sqlite</h1>
 
-SQLite bindings for Mojo with a safe API, Pythonic context-manager
-transactions, and an ORM layer powered by compile-time reflection via
-[morph](https://github.com/ehsanmok/morph).
+<p align="center">
+  <a href="https://prefix.dev/channels/mojo-forge/packages/sqlite"><img src="https://img.shields.io/badge/mojo--forge-v0.3.0-0ea5e9?style=flat-square" alt="mojo-forge v0.3.0"></a>
+  <a href="https://github.com/ehsanmok/sqlite/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ehsanmok/sqlite/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
+  <a href="https://ehsanmok.github.io/sqlite/"><img src="https://img.shields.io/github/actions/workflow/status/ehsanmok/sqlite/docs.yaml?branch=main&label=docs&style=flat-square" alt="Docs"></a>
+  <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/SQLite-3.45%2B%20%C2%B7%20WAL%20%C2%B7%20UDFs%20%C2%B7%20Backup-6366f1?style=flat-square" alt="SQLite 3.45+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-eab308?style=flat-square" alt="License: MIT"></a>
+</p>
 
-## Features
-
-- **Three-layer design**: raw FFI, safe `Database`/`Statement`/`Row` API, and
-  `morph`-based ORM
-- **Pythonic transactions**: `with db.transaction():` commits on success and
-  rolls back automatically on exception (identical to Python's `with conn:`)
-- **ORM**: `create_table`, `insert`, `query` driven by compile-time struct
-  reflection; no SQL to write for basic CRUD
-- **Rich type support**: `String`, `Int`, `Int64`, `Float64`, `Float32`,
-  `Bool`, `List[UInt8]` (stored as `BLOB`), `Optional[T]`
-- **Thoroughly tested**: unit, edge-case, and property-based fuzz tests via
-  [mozz](https://github.com/ehsanmok/mozz)
-
-## Quick Start
-
-### ORM
+<p align="center">
+  High-performance SQLite3 driver and compile-time relational ORM for Mojo with zero external Mojo dependencies.<br>
+  Zero-copy FFI, MRU/LRU statement caching, borrow-checked nested transactions, custom scalar UDFs, online backups, N+1-free relations, and versioned migrations.<br>
+  Guides and API reference at <a href="https://ehsanmok.github.io/sqlite/">ehsanmok.github.io/sqlite</a>.
+</p>
 
 ```mojo
-from sqlite import Database, create_table, insert, query
+from sqlite import Database, DatabaseConfig, Table, TableOptions, TransactionMode
 
 @fieldwise_init
-struct Person(Defaultable, Movable):
+struct User(Copyable, Movable):
+    var id: Int
     var name: String
-    var age:  Int
-    var score: Float64
-
-    def __init__(out self):
-        self.name  = ""
-        self.age   = 0
-        self.score = 0.0
+    var email: String
+    var active: Bool
 
 def main() raises:
-    var db = Database(":memory:")
-    create_table[Person](db, "people")
-    insert[Person](db, "people", Person(name="Alice", age=30, score=9.5))
-    insert[Person](db, "people", Person(name="Bob",   age=25, score=7.2))
+    var db = Database.in_memory()  # or Database("app.db", config=DatabaseConfig.fast_wal())
+    var users = Table[User](db, "users", TableOptions(primary_key="id").with_unique("email"))
+    users.create()
 
-    var rows = query[Person](db, "people")
-    for i in range(len(rows)):
-        print(rows[i].name, rows[i].age, rows[i].score)
-    # Alice 30 9.5
-    # Bob   25 7.2
+    var batch = List[User]()
+    batch.append(User(1, "Ada Lovelace", "ada@example.com", True))
+    batch.append(User(2, "Grace Hopper", "grace@example.com", True))
+    _ = users.insert_many(batch)                                     # 2.75M rows/s (:memory:) · 1.18M rows/s (WAL disk)
+
+    var active = (
+        users.select()
+        .where_eq("active", True)
+        .order_by("name")
+        .all()
+    )                                                                # 3.90M rows/s direct MaybeUninit[T] decode
+
+    with db.transaction(TransactionMode.Immediate) as tx:
+        _ = users.upsert(User(2, "Grace Hopper", "grace@navy.mil", True))
+        with tx.savepoint("optional_audit"):
+            db.execute("CREATE TABLE IF NOT EXISTS audit (msg TEXT)")
 ```
 
-### Transactions
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-layers.dark.excalidraw.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/architecture-layers.excalidraw.svg">
+    <img src="docs/diagrams/architecture-layers.excalidraw.svg" alt="sqlite v0.3.0 three-layer architecture" width="100%">
+  </picture>
+</p>
 
-`db.transaction()` supports Mojo's `with` statement, giving you the same
-auto-commit / auto-rollback semantics as Python's `with conn:`.
+## What `sqlite` provides
 
-#### Context-manager pattern (recommended)
+`sqlite` is written in pure Mojo 1.3.0 calling `libsqlite3` directly — with **zero external Mojo dependencies** and full compile-time reflection via Mojo's built-in `std.reflection`.
 
-```mojo
-from sqlite import Database
+- **Zero-copy C FFI (`sqlite.ffi`):** Process-wide cached `Sqlite3FFI.shared()` (`_get_global`, zero per-DB `dlopen`), 512-byte stack `Array` marshaling for paths/SQL/parameter names, `SQLITE_STATIC` zero-copy bindings, bulk `Span` BLOB copies, and O(1) `sqlite3_column_bytes` reads (preserving embedded NUL bytes in `TEXT`).
+- **Safe, ergonomic Core Driver (`sqlite.db`, `tx`, `cache`, `value`, `error`, `backup`, `udf`):**
+  - `ArcPointer[_ConnState]` shared lifetime prevents Mojo ASAP destruction from ever closing `sqlite3*` while a `Statement`, `Transaction`, `Savepoint`, `Backup`, `Table`, `Query`, or `Migrator` is still in scope.
+  - Re-entrant MRU/LRU `StatementCache` (`SQLITE_PREPARE_PERSISTENT`) with 0-alloc MRU hits and O(1) slot return.
+  - Native Mojo `union SqlValue`, `enum ColumnType`, `enum TransactionMode`, and structured `SqliteError` with primary + extended SQLite codes.
+  - Origin-bound `TxControl[origin]` and `SavepointControl[origin]` for clean `with db.transaction() as tx:` and nested `with tx.savepoint("sp"):` (no `_ = tx^` hacks).
+  - Compact `Row` with by-name column access, lazy `for row in stmt.rows():` iteration, named parameters (`:x`, `@y`, `$z`), `DatabaseConfig.fast_wal()` presets, Online Backup API (`backup_to` / `start_backup`), and pure-Mojo scalar SQL UDFs (`register_scalar_fn`).
+- **Zero-boilerplate Relational ORM (`sqlite.orm`):**
+  - Models only need `@fieldwise_init struct Model(Copyable, Movable):` — no `Defaultable` and no manual copy constructors.
+  - Built-in `SqlCodec` extensions cover `Bool`, `String`, all `Int*`/`UInt*`/`Float*` SIMD widths, `List[UInt8]`, and `Optional[T]`, plus custom user `SqlCodec` types.
+  - `Table[T]` full CRUD (`create`, `drop`, `create_index`, `insert`, `insert_many`, `upsert`, `find_by_id`, `update_by_id`, `delete_by_id`, `count`, `exists`) and fluent SQL-injection-safe `Query[T]` builder.
+  - `ForeignKey` + `OnDelete`, `belongs_to`, `has_many`, N+1-free batch `preload_has_many` / `preload_belongs_to`, typed `inner_join[A, B]`, and transactional versioned `Migrator`.
 
-def transfer(mut db: Database, from_id: Int, to_id: Int, amount: Int) raises:
-    with db.transaction():
-        db.execute(
-            "UPDATE accounts SET balance = balance - "
-            + String(amount) + " WHERE id = " + String(from_id)
-        )
-        db.execute(
-            "UPDATE accounts SET balance = balance + "
-            + String(amount) + " WHERE id = " + String(to_id)
-        )
-    # -> COMMIT on success; ROLLBACK + re-raise if either UPDATE raised
-```
+## Install
 
-For explicit guard access (e.g., conditional rollback without raising), use
-the `var tx` form. Mojo's `with/__exit__` protocol requires a non-consuming
-`__enter__`, so `with ... as tx:` would bind `tx` to `None`:
-
-```mojo
-var tx = db.transaction()   # BEGIN
-db.execute("INSERT ...")
-if some_condition:
-    tx.rollback()           # abort without raising
-    return
-tx.commit()
-```
-
-#### Manual pattern (fine-grained control)
-
-```mojo
-var tx = db.transaction()   # BEGIN
-db.execute("INSERT ...")
-tx.commit()                 # explicit COMMIT
-
-# Abandon without raising: immediate ROLLBACK
-var tx2 = db.transaction()
-db.execute("INSERT ...")
-_ = tx2^                    # consume guard -> ROLLBACK right here
-```
-
-### Raw prepared statements
-
-```mojo
-from sqlite import Database
-
-def main() raises:
-    var db = Database(":memory:")
-    db.execute("CREATE TABLE t (id INTEGER, label TEXT)")
-
-    var stmt = db.prepare("INSERT INTO t VALUES (?, ?)")
-    stmt.bind_int(1, 42)
-    stmt.bind_text(2, "hello")
-    _ = stmt.step()
-
-    var q = db.prepare("SELECT id, label FROM t")
-    while True:
-        var row = q.step()
-        if not row:
-            break
-        print(row.value().int_val(0), row.value().text_val(1))
-        # 42  hello
-```
-
-### Server use
-
-`step_row()` reads the current row in place, with no `Row` copy:
-
-```mojo
-var q = db.prepare("SELECT id, label FROM t")
-while q.step_row():
-    print(q.column_int(0), q.column_text(1))
-```
-
-`append_column_text(col, out)` copies a text column straight into a
-`List[UInt8]`, which suits building a response body without a `String` per
-column.
-
-Open with explicit flags and a busy timeout for file databases shared by
-several connections (use one `Database` per thread or worker):
-
-```mojo
-from sqlite import (
-    Database,
-    SQLITE_OPEN_READWRITE,
-    SQLITE_OPEN_CREATE,
-    SQLITE_OPEN_NOMUTEX,
-)
-
-var db = Database(
-    "app.db",
-    flags=SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
-    busy_timeout_ms=5000,
-)
-db.execute("PRAGMA journal_mode=WAL")
-```
-
-`reset()` keeps bound parameters; call `clear_bindings()` to null them.
-
-## Installation
-
-Add `sqlite` from [mojo-forge](https://prefix.dev/channels/mojo-forge) to your project's `pixi.toml`:
+Add `sqlite` from [mojo-forge](https://prefix.dev/channels/mojo-forge/packages/sqlite) to your `pixi.toml`:
 
 ```toml
 [workspace]
 channels = [
   "https://prefix.dev/mojo-forge",
   "https://conda.modular.com/max",
-  "https://prefix.dev/conda-forge",
+  "conda-forge",
 ]
+platforms = ["linux-64", "osx-arm64"]
 
 [dependencies]
-sqlite = ">=0.2.3,<0.3"
+mojo = ">=1.3.0,<2.0.0"
+sqlite = ">=0.3.0,<0.4"
 ```
-
-Then run:
 
 ```bash
 pixi install
 ```
 
-For the latest development version from git (requires `preview = ["pixi-build"]` under `[workspace]`):
+Requires [pixi](https://pixi.sh). `libsqlite` is resolved automatically from `conda-forge`.
 
-```toml
-[dependencies]
-sqlite = { git = "https://github.com/ehsanmok/sqlite.git", branch = "main" }
-```
+## Benchmarks
+
+Measured with `pixi run bench` (compiled via `mojo build`, x86_64 Linux, Mojo `1.3.0`, SQLite `3.55.0`):
+
+| Operation | Baseline pattern | `sqlite v0.3.0` fast path | Throughput | Speedup |
+|---|---|---|---:|---:|
+| **Point lookups** (20,000 queries) | `prepare()` + `Row` (`48.18 ms`) | `prepare_cached()` + `step_row()` + `span` (`7.22 ms`) | **2.77M ops/s** | **6.7x** |
+| **ORM bulk insert** (20,000 rows, `:memory:`) | Per-row `prepare()` + `step()` (`50.24 ms`) | `Table[T].insert_many()` (`7.29 ms`) | **2.75M rows/s** | **6.9x** |
+| **File-backed disk insert** | Default autocommit (`161 rows/s`) | `DatabaseConfig.fast_wal()` + `insert_many()` (`16.98 ms` / 20k) | **1.18M rows/s** | **7,277x** |
+| **ORM full-table scan** (50,000 rows) | `step()` + `Row` alloc (`27.69 ms`) | `Table[T].all()` direct `MaybeUninit[T]` (`12.82 ms`) | **3.90M rows/s** | **2.2x** |
+| **Wide TEXT scan** (50,000 × 104 B) | `step()` + `Row` + `String` (`16.10 ms`) | `step_row()` + zero-copy `column_text_span()` (`4.21 ms`) | **11.89M rows/s** | **3.8x** |
+
+See [Performance](docs/performance.md) for methodology and optimization patterns.
+
+## Documentation
+
+| Guide | Topics |
+|---|---|
+| [Overview](docs/index.md) | Package layout and three-layer summary |
+| [Getting Started](docs/getting-started.md) | Installation from `mojo-forge`, five-minute tour, and local commands |
+| [1. Queries & Binding](docs/tutorial/01-queries-and-binding.md) | LRU caching, named parameters, `SqlValue`, `Row`, and zero-copy spans |
+| [2. Transactions & Savepoints](docs/tutorial/02-transactions-and-savepoints.md) | `with db.transaction() as tx:`, `TransactionMode`, and nested savepoints |
+| [3. ORM & Query Builder](docs/tutorial/03-orm-and-query-builder.md) | Zero-boilerplate models, `Table[T]`, `Query[T]`, and custom `SqlCodec` |
+| [4. Relations & Migrations](docs/tutorial/04-relations-and-migrations.md) | Foreign keys, N+1-free preloading, typed `inner_join[A, B]`, and `Migrator` |
+| [5. Advanced SQLite](docs/tutorial/05-advanced-sqlite.md) | `DatabaseConfig.fast_wal()`, Online Backup API, and pure-Mojo scalar UDFs |
+| [Architecture](docs/architecture.md) | Three-layer design, `ArcPointer[_ConnState]`, and Excalidraw diagrams |
+| [Performance](docs/performance.md) | Measured throughput tables and hot-path checklist |
 
 ## Examples
 
-Progressive examples live in [`examples/`](examples/):
+Run any of the 10 self-contained examples via `pixi run example-01` .. `pixi run example-10` (or `pixi run examples`):
 
-| File | What it shows |
-|---|---|
-| `01_hello_sqlite.mojo` | Open a database, `CREATE TABLE`, `INSERT`, `SELECT` |
-| `02_prepared_statements.mojo` | Bind parameters, iterate rows, reuse statements |
-| `03_all_types.mojo` | Every supported column type round-trip |
-| `04_orm_basics.mojo` | ORM `create_table` / `insert` / `query` |
-| `05_orm_optional.mojo` | `Optional` fields, `WHERE` / `ORDER BY` |
-| `06_contacts_app.mojo` | Realistic CRUD mini-app with transactions |
-| `07_transactions.mojo` | Bank-transfer demo: `with`, `as tx`, manual, `_ = tx^` |
-
-Full API reference: [ehsanmok.github.io/sqlite](https://ehsanmok.github.io/sqlite)
+- `01_hello_sqlite.mojo` — Opening a database, executing SQL, lazy `stmt.rows()`
+- `02_prepared_statements.mojo` — Named parameters (`:name`), LRU cache stats
+- `03_all_types.mojo` — All five SQLite storage classes + `match` on `SqlValue`
+- `04_orm_basics.mojo` — Zero-boilerplate structs and `Table[T]`
+- `05_orm_optional.mojo` — `Optional[T]` nullable columns and parameterized `Query[T]`
+- `06_contacts_app.mojo` — Full CRUD contacts app with `insert_many`, `update_by_id`, `upsert`
+- `07_transactions.mojo` — `TransactionMode.Immediate`, `with ... as tx:`, nested savepoints
+- `08_query_builder_and_crud.mojo` — Custom `SqlCodec` (`Email`), indexes, chained queries
+- `09_relations_and_migrations.mojo` — `ForeignKey` cascades, `preload_has_many`, `inner_join`, `Migrator`
+- `10_udf_and_backup.mojo` — Custom Mojo scalar SQL UDFs and incremental Online Backup
 
 ## Development
 
 ```bash
-pixi run tests          # run all tests (db + ORM + fuzz)
-pixi run test-db        # db layer only
-pixi run test-orm       # ORM layer only
-pixi run test-fuzz      # property-based fuzz tests
-pixi run examples       # run all examples
-pixi run example-07     # transactions example
-pixi run bench          # micro-benchmarks
-pixi run -e dev docs    # build and open API docs
-pixi run format         # auto-format source
+pixi run precompile-check  # verify warning-free compilation with -Werror
+pixi run tests             # run db, orm, and relations/migrations test suites (125 tests)
+pixi run test-fuzz         # run 16,500 property-based fuzz trials (mozz)
+pixi run examples          # run all 10 examples
+pixi run bench             # run compiled throughput benchmarks
+pixi run -e dev format     # format with mojo format
+pixi run -e dev docs       # build + serve local mojodoc site
 ```
 
 ## License

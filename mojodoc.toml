@@ -1,0 +1,56 @@
+[site]
+title = "sqlite: High-Performance SQLite3 Driver and Relational ORM for Mojo"
+description = "Zero-dependency SQLite3 driver and compile-time relational ORM for Mojo with zero-copy FFI, MRU/LRU statement caching, safe nested transactions, custom scalar UDFs, online backups, fluent parameterized queries, N+1-free preloading, and versioned migrations."
+repository = "https://github.com/ehsanmok/sqlite"
+
+[theme]
+accent = "#0ea5e9"
+mode = "auto"
+logo = "docs/logo.svg"
+favicon = "docs/favicon.svg"
+custom_css = "docs/brand.css"
+footer = "sqlite v0.3.0 · MIT"
+
+[nav]
+order = [
+  "db",
+  "tx",
+  "value",
+  "error",
+  "cache",
+  "backup",
+  "udf",
+  "orm",
+  "orm.table",
+  "orm.query",
+  "orm.relations",
+  "orm.migrations",
+  "orm.schema",
+  "orm.codec",
+  "ffi",
+]
+links = [
+  "Getting Started|/docs/getting-started/index.html",
+  "Tutorial|/docs/tutorial/01-queries-and-binding/index.html",
+  "Architecture|/docs/architecture/index.html",
+  "Performance|/docs/performance/index.html",
+]
+
+[pages]
+dir = "docs"
+title = "Docs"
+sections = ["Getting Started", "Tutorial", "Deep Dives"]
+
+[llms]
+enabled = true
+summary = "Zero-dependency SQLite3 driver and compile-time relational ORM for Mojo. Layer 1 provides zero-copy C FFI with process-wide cached libsqlite3 symbols, stack-allocated path/SQL marshaling, SQLITE_STATIC bindings, and O(1) column_bytes reads. Layer 2 provides Database, DatabaseConfig (WAL presets), MRU/LRU StatementCache, SqlValue union, ColumnType enum, SqliteError, Row with by-name access, lazy RowIter, Transaction/TxControl/Savepoint, Online Backup API, and pure-Mojo scalar SQL UDFs. Layer 3 provides a built-in reflection ORM (zero external Mojo dependencies): Table[T] CRUD + insert_many + upsert, fluent SQL-injection-safe Query[T], SqlCodec custom types, ForeignKey + OnDelete, belongs_to/has_many, N+1-free preload_has_many/preload_belongs_to, typed inner_join[A, B], and transactional Migrator."
+notes = """
+Inside a clone of sqlite, pass `-I .` (`pixi run mojo -I . file.mojo` or `pixi run tests`).
+Key rules:
+(1) Import directly from `sqlite`: `from sqlite import Database, DatabaseConfig, Statement, Row, SqlValue, ColumnType, TransactionMode, Table, TableOptions, ForeignKey, OnDelete, Query, SqlCodec, Migrator, UdfArgs, UdfResult, belongs_to, has_many, preload_has_many, preload_belongs_to, inner_join`.
+(2) `Database` and all derived handles (`Statement`, `Transaction`, `Savepoint`, `Backup`, `Table[T]`, `Query[T]`, `Migrator`) share an `ArcPointer[_ConnState]`, so Mojo ASAP destruction can never close `sqlite3*` prematurely.
+(3) Use `with db.transaction():` for automatic commit/rollback, or `with db.transaction(TransactionMode.Immediate) as tx:` for conditional `tx.rollback()`, early `tx.commit()`, or nested `with tx.savepoint("name"):`. Never use `_ = tx^`.
+(4) For maximum read throughput, prefer `db.prepare_cached(sql)` + `stmt.step_row()` + `stmt.column_int`/`stmt.column_text_span` (zero heap allocation). For ergonomic reads, use `for row in stmt.rows():` with `row.int_by_name("id")` / `row.text_by_name("name")`.
+(5) ORM models only require `@fieldwise_init struct Model(Copyable, Movable):` — no `Defaultable` and no manual copy constructors. Built-in codecs cover `Bool`, `String`, all `Int*`/`UInt*`/`Float*` SIMD widths, `List[UInt8]`, and `Optional[T]`. Implement `SqlCodec` for custom domain types.
+(6) Prefer `Table[T].insert_many(batch)` for bulk writes, `DatabaseConfig.fast_wal()` for file-backed databases, and `preload_has_many`/`preload_belongs_to` to avoid N+1 queries.
+"""

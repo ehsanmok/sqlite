@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="sqlite logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131c31"/>
+      <stop offset="55%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#060913"/>
+    </linearGradient>
+
+    <linearGradient id="rim" x1="14" y1="8" x2="114" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#0ea5e9" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0.7"/>
+    </linearGradient>
+
+    <radialGradient id="glow" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="#6366f1" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0b1120" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="cylTop" x1="26" y1="22" x2="96" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="55%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+
+    <linearGradient id="cylStroke" x1="28" y1="26" x2="94" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+
+    <linearGradient id="boltGrad" x1="78" y1="54" x2="104" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="50%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded squircle tile -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- SQLite cylinder body (3-layer relational stack) -->
+  <path
+    d="M28 36 V88 C28 96.5 43.2 103 62 103 C80.8 103 96 96.5 96 88 V36"
+    fill="#0f172a"
+    fill-opacity="0.72"
+    stroke="url(#cylStroke)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Top database platter -->
+  <ellipse
+    cx="62"
+    cy="36"
+    rx="34"
+    ry="13"
+    fill="url(#cylTop)"
+    fill-opacity="0.22"
+    stroke="url(#cylStroke)"
+    stroke-width="3.6"
+  />
+
+  <!-- Inner specular ring on top platter -->
+  <ellipse
+    cx="62"
+    cy="36"
+    rx="22"
+    ry="7.5"
+    stroke="#bae6fd"
+    stroke-opacity="0.45"
+    stroke-width="1.8"
+    stroke-dasharray="5 5"
+  />
+
+  <!-- Layer dividers (FFI / Core DB / Relational ORM) -->
+  <path
+    d="M28 54 C28 62 43.2 68 62 68 C80.8 68 96 62 96 54"
+    stroke="url(#cylStroke)"
+    stroke-width="3"
+    stroke-opacity="0.88"
+    stroke-linecap="round"
+  />
+  <path
+    d="M28 72 C28 80 43.2 86 62 86 C74 86 84 83.2 90 78.8"
+    stroke="url(#cylStroke)"
+    stroke-width="3"
+    stroke-opacity="0.72"
+    stroke-linecap="round"
+  />
+
+  <!-- Accent data nodes on layer 2 -->
+  <circle cx="42" cy="59" r="2.6" fill="#7dd3fc"/>
+  <circle cx="52" cy="61.5" r="2.6" fill="#38bdf8"/>
+  <circle cx="42" cy="77" r="2.6" fill="#818cf8"/>
+  <circle cx="52" cy="79.5" r="2.6" fill="#6366f1"/>
+
+  <!-- High-velocity Mojo flame/lightning spark badge -->
+  <path
+    d="M93 52 L77 77 H89 L84 101 L104 72 H91 L93 52 Z"
+    fill="url(#boltGrad)"
+    stroke="#0b1120"
+    stroke-width="2.4"
+    stroke-linejoin="round"
+    filter="url(#softGlow)"
+  />
+</svg>
