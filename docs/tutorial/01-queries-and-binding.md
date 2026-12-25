@@ -63,6 +63,10 @@ def main() raises:
     _ = ins.exec()
 ```
 
+![A cached statement is taken from the cache or compiled, used, then reset and returned when it goes out of scope](../diagrams/statement-cache.excalidraw.svg)
+
+You never return a statement yourself. Going out of scope resets it, clears its bindings and puts it back, so the next `prepare_cached` with the same SQL skips compilation. If that handle is still in use, you get a new one.
+
 ### Parameter syntax and introspection
 
 SQLite supports five parameter styles, and `Statement` accepts all of them:

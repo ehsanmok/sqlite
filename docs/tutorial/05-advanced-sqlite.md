@@ -72,6 +72,10 @@ while not backup.step(pages=64):
 backup.finish()
 ```
 
+![Incremental backup loop: step until it returns True, then finish](../diagrams/backup-loop.excalidraw.svg)
+
+The loop has one exit for success. `False` means call `step` again, whether pages remain or the database was busy or locked.
+
 Per SQLite's Online Backup specification, `backup.step()` treats transient `SQLITE_BUSY` and `SQLITE_LOCKED` codes as retryable (`return False`) and raises only on fatal I/O errors. `Backup` retains `ArcPointer[_ConnState]` references to both connections and calls `sqlite3_backup_finish` in `__deinit__` if abandoned early.
 
 ## Custom scalar SQL functions (UDFs)
