@@ -71,12 +71,12 @@
               },
               {
                 "id": "span",
-                "label": "column_text_span()\n11.9M rows/s · 0 Alloc",
+                "label": "column_text_span()\n16.87M rows/s · 0 Alloc",
                 "kind": "terminal"
               },
               {
                 "id": "orm",
-                "label": "MaybeUninit[T] Decode\n3.9M rows/s · No Row Obj",
+                "label": "MaybeUninit[T] Decode\n6.39M rows/s · No Row Obj",
                 "kind": "terminal"
               }
             ],
@@ -797,12 +797,12 @@
               },
               {
                 "id": "span",
-                "label": "column_text_span()\n11.9M rows/s · 0 Alloc",
+                "label": "column_text_span()\n16.87M rows/s · 0 Alloc",
                 "kind": "terminal"
               },
               {
                 "id": "orm",
-                "label": "MaybeUninit[T] Decode\n3.9M rows/s · No Row Obj",
+                "label": "MaybeUninit[T] Decode\n6.39M rows/s · No Row Obj",
                 "kind": "terminal"
               }
             ],
@@ -1624,14 +1624,14 @@
       "created": 1797900498097,
       "link": null,
       "locked": false,
-      "text": "column_text_span()\n11.9M rows/s · 0\nAlloc",
+      "text": "column_text_span()\n16.87M rows/s · 0\nAlloc",
       "fontSize": 20,
       "baseFontSize": null,
       "fontFamily": 5,
       "textAlign": "center",
       "verticalAlign": "middle",
       "containerId": "upE1a8TOG2V1rnNMKlgI9",
-      "originalText": "column_text_span()\n11.9M rows/s · 0\nAlloc",
+      "originalText": "column_text_span()\n16.87M rows/s · 0\nAlloc",
       "autoResize": true,
       "lineHeight": 1.25,
       "labelPosition": null
@@ -1664,14 +1664,14 @@
       "created": 1797900498097,
       "link": null,
       "locked": false,
-      "text": "MaybeUninit[T]\nDecode\n3.9M rows/s · No\nRow Obj",
+      "text": "MaybeUninit[T]\nDecode\n6.39M rows/s · No\nRow Obj",
       "fontSize": 20,
       "baseFontSize": null,
       "fontFamily": 5,
       "textAlign": "center",
       "verticalAlign": "middle",
       "containerId": "IY2P5bTFHsBvaA8haBhD5",
-      "originalText": "MaybeUninit[T]\nDecode\n3.9M rows/s · No\nRow Obj",
+      "originalText": "MaybeUninit[T]\nDecode\n6.39M rows/s · No\nRow Obj",
       "autoResize": true,
       "lineHeight": 1.25,
       "labelPosition": null
